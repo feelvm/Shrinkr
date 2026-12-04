@@ -88,8 +88,8 @@ jobs:
         shell: pwsh
         run: |
           $ProgressPreference = 'SilentlyContinue'
-          $tag = "autobuild-2026-11-13-12-43"
-          $asset = "ffmpeg-N-128889-g88c46fce27-win64-gpl.zip"
+          $tag = "autobuild-2026-12-04-12-45"
+          $asset = "ffmpeg-N-129501-g48f73e9288-win64-gpl.zip"
           $pin = Select-String -Path FFMPEG-PINS.sha256 -Pattern ("^[0-9a-f]{64}[ 	]+" + [regex]::Escape($asset)) |
             Select-Object -First 1
           if (-not $pin) { throw "no SHA-256 pin for $asset in FFMPEG-PINS.sha256" }

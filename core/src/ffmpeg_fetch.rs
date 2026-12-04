@@ -19,11 +19,13 @@ pub fn supported() -> bool {
 
 /// The pinned FFmpeg-Builds artifact this install fetches, as
 /// `<tag>/<asset>` under github.com/FFmpeg-Builds/FFmpeg-Builds. A dated
-/// autobuild tag is immutable (its asset names are versioned and never
-/// replaced) — unlike the floating "latest" tag this URL used to point at.
-/// Bumping means a new entry in FFMPEG-PINS.sha256 plus this constant.
-const WIN64_TAG: &str = "autobuild-2026-11-13-12-43";
-const WIN64_ASSET: &str = "ffmpeg-N-128889-g88c46fce27-win64-gpl.zip";
+/// autobuild tag's assets are immutable (versioned names, never replaced
+/// on rebuild) — unlike the floating "latest" tag this URL used to point
+/// at. Upstream prunes old autobuild releases after a while, though, so
+/// an aged pin 404s; bumping means a new entry in FFMPEG-PINS.sha256
+/// plus this constant (procedure in that file's header).
+const WIN64_TAG: &str = "autobuild-2026-12-04-12-45";
+const WIN64_ASSET: &str = "ffmpeg-N-129501-g48f73e9288-win64-gpl.zip";
 
 /// Expected SHA-256 of [`WIN64_ASSET`], read from the repo's pins file —
 /// the same source the release workflow verifies its sidecar downloads
