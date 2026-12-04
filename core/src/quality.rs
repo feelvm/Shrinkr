@@ -438,7 +438,8 @@ fn audio_packet_bytes(path: &Path, cancel: &Arc<AtomicBool>) -> Result<Vec<u64>,
     ]
     .into_iter()
     .map(String::from)
-    .chain([path.to_string_lossy().into_owned()])
+    // `-i` so a leading-dash file name is read as a path, not an option.
+    .chain(["-i".to_string(), path.to_string_lossy().into_owned()])
     .collect();
     let bytes = analyse::<AudioBytes>("ffprobe", &args, cancel, AudioBytes::read)?;
     Ok(bytes.0.into_values().collect())

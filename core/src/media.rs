@@ -282,6 +282,9 @@ pub fn probe_file(path: &Path) -> Result<MediaFile> {
             "-of",
             "json",
         ])
+        // `-i` so a file literally named like an option (e.g. "-foo.mkv")
+        // is read as a path, not parsed as an ffprobe option.
+        .arg("-i")
         .arg(path)
         .output()
         .context("ffprobe failed — is ffmpeg installed and on PATH?")?;

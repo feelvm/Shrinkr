@@ -1448,6 +1448,8 @@ fn source_last_pts(path: &Path, header_dur: f64) -> Option<f64> {
             "-of",
             "csv=p=0",
         ])
+        // `-i` so a leading-dash file name is read as a path, not an option.
+        .arg("-i")
         .arg(path)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

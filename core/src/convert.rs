@@ -1394,6 +1394,8 @@ fn primary_audio_duration(path: &Path, cancel: &Arc<AtomicBool>) -> Result<f64, 
                 "-of",
                 "compact=p=0:nk=0",
             ])
+            // `-i` so a leading-dash file name is read as a path, not an option.
+            .arg("-i")
             .arg(path),
         cancel,
         false,
