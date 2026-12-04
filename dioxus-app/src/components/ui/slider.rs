@@ -27,6 +27,13 @@ pub fn Slider(
     #[props(default = 50.0)] value: f64,
     #[props(optional)] disabled: bool,
     #[props(optional)] oninput: Option<EventHandler<FormEvent>>,
+    /// Commit handler: for a range input the DOM fires `change` once per
+    /// gesture (pointer/keyboard release), where `input` fires per drag
+    /// step. Callers that trigger expensive recomputation should keep
+    /// `oninput` for live display in a cheap local signal and commit
+    /// through this.
+    #[props(optional)]
+    onchange: Option<EventHandler<FormEvent>>,
 ) -> Element {
     let merged = tw_merge!(
         "overflow-hidden relative bg-transparent transition-all duration-100 ease-in-out appearance-none disabled:opacity-30 disabled:cursor-not-allowed text-[1.5rem] w-[12.5em] text-primary active:cursor-grabbing disabled:grayscale",
@@ -45,6 +52,11 @@ pub fn Slider(
             disabled: disabled,
             oninput: move |e| {
                 if let Some(handler) = &oninput {
+                    handler.call(e);
+                }
+            },
+            onchange: move |e| {
+                if let Some(handler) = &onchange {
                     handler.call(e);
                 }
             },

@@ -117,48 +117,112 @@ pub fn log_file() -> Option<std::path::PathBuf> {
     Some(dir.join("shrinkr.log"))
 }
 
-fn sink() -> Option<&'static std::sync::Mutex<std::fs::File>> {
-    static SINK: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
-        std::sync::OnceLock::new();
-    SINK.get_or_init(|| {
-        let path = log_file()?;
-        // One rotation is enough to keep the last run and the one before it.
-        const CAP: u64 = 4 * 1024 * 1024;
-        if std::fs::metadata(&path)
-            .map(|m| m.len() > CAP)
-            .unwrap_or(false)
-        {
-            let _ = std::fs::rename(&path, path.with_extension("log.1"));
+fn open_sink() -> Option<std::fs::File> {
+    let path = log_file()?;
+    // One rotation is enough to keep the last run and the one before it.
+    const CAP: u64 = 4 * 1024 * 1024;
+    if std::fs::metadata(&path)
+        .map(|m| m.len() > CAP)
+        .unwrap_or(false)
+    {
+        let _ = std::fs::rename(&path, path.with_extension("log.1"));
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()
+}
+
+/// What the writer thread consumes: one formatted line, or a flush
+/// handshake (ack sent back once everything queued before it is on disk).
+enum PipeMsg {
+    Line(String),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+/// The single writer pipe. `to_file` used to `write()` synchronously from
+/// whichever thread logged — on the GUI that is the UI coroutine under
+/// the state lock, once per log line (probe warnings stream at scan
+/// rate). Lines are now handed to one writer thread; [`flush`] drains
+/// them on the exit paths.
+///
+/// `Mutex<Option<Sender>>` because `mpsc::Sender` is `Send` but not
+/// `Sync`, and every thread reaches this through the `OnceLock`.
+static PIPE: std::sync::OnceLock<std::sync::Mutex<Option<std::sync::mpsc::Sender<PipeMsg>>>> =
+    std::sync::OnceLock::new();
+
+fn pipe() -> &'static std::sync::Mutex<Option<std::sync::mpsc::Sender<PipeMsg>>> {
+    PIPE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<PipeMsg>();
+        let mut file = match open_sink() {
+            Some(f) => f,
+            None => return std::sync::Mutex::new(None),
+        };
+        // A dedicated writer owns the handle: no cross-thread file lock,
+        // and the logging threads never touch the disk at all.
+        let spawned = std::thread::Builder::new()
+            .name("shrinkr-log-writer".into())
+            .spawn(move || {
+                use std::io::Write;
+                for msg in rx {
+                    match msg {
+                        PipeMsg::Line(line) => {
+                            let _ = writeln!(file, "{line}");
+                        }
+                        // Ack only after the lines queued ahead of this
+                        // flush have been written.
+                        PipeMsg::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            });
+        match spawned {
+            Ok(_) => std::sync::Mutex::new(Some(tx)),
+            // Could not start a writer (resource exhaustion). Best-effort
+            // logging turns off, same as an unwritable location — the
+            // alternative would be re-introducing synchronous writes on
+            // whatever thread failed to spawn here.
+            Err(_) => std::sync::Mutex::new(None),
         }
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .ok()
-            .map(std::sync::Mutex::new)
     })
-    .as_ref()
 }
 
 /// Append one timestamped line to the diagnostic log (no-op when the
 /// location isn't writable). Used by [`LogEntry::new`] and the panic hook.
+/// The write itself happens on the writer thread; call [`flush`] before
+/// the process exits to guarantee the line reached the disk.
 pub fn to_file(line: &str) {
-    use std::io::Write;
-    let Some(sink) = sink() else { return };
-    let Ok(mut f) = sink.lock() else { return };
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
         % 86_400;
-    let _ = writeln!(
-        f,
+    let formatted = format!(
         "[{:02}:{:02}:{:02}Z] {}",
         secs / 3600,
         (secs % 3600) / 60,
         secs % 60,
         line
     );
+    let Ok(guard) = pipe().lock() else { return };
+    let Some(tx) = guard.as_ref() else { return };
+    let _ = tx.send(PipeMsg::Line(formatted));
+}
+
+/// Block until every line logged before this call is on disk (bounded
+/// wait: a wedged writer must not hang an exit path). No-op when file
+/// logging is disabled. Called on the GUI exit paths and after the panic
+/// hook's last line.
+pub fn flush() {
+    let Ok(guard) = pipe().lock() else { return };
+    let Some(tx) = guard.clone() else { return };
+    drop(guard);
+    let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
+    if tx.send(PipeMsg::Flush(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(5));
+    }
 }
 
 /// Toggle state for the six severity lanes, indexed by `Level as usize`.
@@ -351,6 +415,8 @@ mod tests {
         };
         let marker = format!("shrinkr-log-test-{}", std::process::id());
         to_file(&marker);
+        // Writes land on the log-writer thread; drain them before reading.
+        flush();
         let body = std::fs::read_to_string(&path).unwrap_or_default();
         assert!(
             body.contains(&marker),

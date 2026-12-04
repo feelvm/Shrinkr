@@ -547,10 +547,12 @@ pub fn spawn_saver() {
 /// most once per second, so without this the last changes a user made
 /// before closing the app died with the process — "I picked these
 /// settings, closed it, and they were back to defaults on the next
-/// launch". Best-effort: an unwritable folder just leaves the file as it
-/// was.
+/// launch". Also drains the on-disk diagnostic log, whose lines are
+/// written by its own background thread. Best-effort: an unwritable
+/// folder just leaves the file as it was.
 pub fn flush() {
     write_pending_now();
+    shrinkr_core::log::flush();
 }
 
 fn history_store() -> &'static RwLock<History> {

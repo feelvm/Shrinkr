@@ -42,6 +42,10 @@ pub enum JobMsg {
         done: usize,
         total: usize,
         file: Option<MediaFile>,
+        /// History verdict computed on the probe worker: the UI thread
+        /// must never stat files under the state write lock (a cold
+        /// cache or network share turns that into a per-file stall).
+        already_processed: bool,
         err: Option<String>,
     },
     ProbeDone {
@@ -172,6 +176,10 @@ pub enum JobMsg {
         snapshot: crate::persist::QueueSnapshot,
         probed: Vec<(PathBuf, Option<MediaFile>)>,
     },
+    /// Ledger size, loaded on the warmup worker: parsing `history.json`
+    /// (potentially thousands of entries) must not sit on the first
+    /// paint's critical path.
+    HistoryCount(usize),
     OptimizeAdded(Vec<PathBuf>),
     OptimizeScanStarted {
         n: usize,
@@ -269,6 +277,9 @@ pub fn start_warmup(tx: UnboundedSender<JobMsg>) {
         let ffmpeg = tool_ok("ffmpeg");
         let ffprobe = tool_ok("ffprobe");
         send(&tx, JobMsg::ToolsChecked { ffmpeg, ffprobe });
+        // Ledger size first: this is where `history.json` gets parsed
+        // (the UI thread must not pay for it on the first paint).
+        send(&tx, JobMsg::HistoryCount(crate::persist::history_count()));
         // Populate the core OnceLocks; the UI reads them only after the
         // corresponding Ready message arrives, so nothing blocks.
         let _ = shrinkr_core::hw::caps();
@@ -281,8 +292,15 @@ pub fn start_warmup(tx: UnboundedSender<JobMsg>) {
 /// One worker: walk targets, report hits, then probe each.
 /// Keeps scan→probe ordering without UI-thread round-trips. `gen` is the
 /// selection's scan token; Clear bumps it and the UI drops everything
-/// this worker reports afterwards.
-pub fn start_scan(tx: UnboundedSender<JobMsg>, targets: Vec<PathBuf>, gen: u64) {
+/// this worker reports afterwards. `skip_processed` snapshots the
+/// history-skip setting at scan start so the probe workers can resolve
+/// the verdict against the ledger off-thread.
+pub fn start_scan(
+    tx: UnboundedSender<JobMsg>,
+    targets: Vec<PathBuf>,
+    gen: u64,
+    skip_processed: bool,
+) {
     thread::spawn(move || {
         let mut seen: HashSet<PathBuf> = HashSet::new();
         let mut hits: Vec<PathBuf> = vec![];
@@ -342,16 +360,24 @@ pub fn start_scan(tx: UnboundedSender<JobMsg>, targets: Vec<PathBuf>, gen: u64) 
                 }
                 let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                 match probe_file(&hits[i]) {
-                    Ok(mf) => send(
-                        &tx,
-                        JobMsg::ProbeOne {
-                            gen,
-                            done: n,
-                            total,
-                            file: Some(mf),
-                            err: None,
-                        },
-                    ),
+                    Ok(mf) => {
+                        // History verdict on the worker: the old
+                        // UI-thread was_processed() stat()ed every probed
+                        // file under the state write lock — a cold cache
+                        // or network share stalled the UI per file.
+                        let already = skip_processed && crate::persist::was_processed(&mf.path);
+                        send(
+                            &tx,
+                            JobMsg::ProbeOne {
+                                gen,
+                                done: n,
+                                total,
+                                file: Some(mf),
+                                already_processed: already,
+                                err: None,
+                            },
+                        );
+                    }
                     Err(e) => send(
                         &tx,
                         JobMsg::ProbeOne {
@@ -359,6 +385,7 @@ pub fn start_scan(tx: UnboundedSender<JobMsg>, targets: Vec<PathBuf>, gen: u64) 
                             done: n,
                             total,
                             file: None,
+                            already_processed: false,
                             err: Some(format!("{}: {:#}", hits[i].display(), e)),
                         },
                     ),
@@ -830,6 +857,32 @@ pub fn start_exec(
     shrinkr_core::pause::reset();
     thread::spawn(move || {
         let t0 = Instant::now();
+        // Fail fast when ffmpeg is missing — on the worker, not the click
+        // handler that used to spawn `ffmpeg -version` on the UI thread and
+        // freeze the window at the exact moment the user pressed Process.
+        // Same shape as the work-folder probe below: one clear line, the
+        // batch ends without touching a single file.
+        if shrinkr_core::process::cmd("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            send(
+                &tx,
+                JobMsg::ExecError {
+                    job: None,
+                    msg: "ffmpeg missing — press Download FFmpeg in the header, or grab a release archive (FFmpeg is bundled).".into(),
+                },
+            );
+            send(
+                &tx,
+                JobMsg::ExecDone {
+                    freed: 0,
+                    elapsed_s: 0.0,
+                },
+            );
+            return;
+        }
         // Never start a batch into a folder this process can't write to:
         // every file would fail on its output instead. `work_root` probes
         // temp and app data, and explains a sandboxed/restricted launch
@@ -1359,10 +1412,15 @@ pub fn start_ffmpeg_fetch(tx: UnboundedSender<JobMsg>) {
         let progress_tx = tx.clone();
         let r = shrinkr_core::ffmpeg_fetch::fetch(move |done, total| {
             if let Some(total) = total.filter(|t| *t > 0) {
-                send(
-                    &progress_tx,
-                    JobMsg::FfmpegFetchProgress((done as f64 / total as f64).min(1.0)),
-                );
+                // The archive is ~100 MB and the callback fires per read
+                // chunk — hundreds of messages over seconds, each one a
+                // full-tree render. Gate through the same 150 ms window
+                // every other progress stream uses; the final tick always
+                // passes so the bar never sticks short of 100%.
+                let frac = (done as f64 / total as f64).min(1.0);
+                if progress_due(frac) {
+                    send(&progress_tx, JobMsg::FfmpegFetchProgress(frac));
+                }
             }
         });
         match r {
@@ -1908,6 +1966,24 @@ pub fn start_convert_exec(
 ) {
     thread::spawn(move || {
         let t0 = Instant::now();
+        // Fail fast when ffmpeg is missing — on the worker, not in the
+        // click handler that used to spawn `ffmpeg -version` on the UI
+        // thread. One clear line, the run ends without touching a file.
+        if shrinkr_core::process::cmd("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            send(
+                &tx,
+                JobMsg::ConvertError {
+                    job: None,
+                    msg: "ffmpeg missing — press Download FFmpeg in the header, or grab a release archive (FFmpeg is bundled).".into(),
+                },
+            );
+            send(&tx, JobMsg::ConvertDone { elapsed_s: 0.0 });
+            return;
+        }
         let parallel = 2usize.min(indices.len().max(1));
         let files = Arc::new(files);
         let queue = Arc::new(indices);
@@ -1983,16 +2059,42 @@ fn start_pending_scan(s: &mut AppState) {
     let targets = std::mem::take(&mut s.targets);
     s.scanning = true;
     s.push_log(format!("Scanning {} selected item(s) …", targets.len()));
-    start_scan(tx, targets, s.scan_gen);
+    start_scan(tx, targets, s.scan_gen, s.skip_processed);
 }
 
 /// Apply one job message to UI state. Runs on the UI thread (coroutine).
-/// The wrapper persists the unfinished queue after every message so a
-/// crash/force-quit can restore the remaining work on the next launch.
+/// The wrapper persists the unfinished queue after messages that can
+/// change it — progress ticks and scans used to pay the full queue
+/// snapshot (one path clone per unfinished file, under the state write
+/// lock) ~7×/s for nothing.
 pub fn apply_msg(state: &mut Signal<AppState>, msg: JobMsg) {
+    let queue_dirty = changes_queue(&msg);
     let mut s = state.write();
     apply_msg_inner(&mut s, msg);
-    crate::persist::save_queue(&s);
+    if queue_dirty {
+        crate::persist::save_queue(&s);
+    }
+}
+
+/// Whether the handler can change what a queue snapshot would capture:
+/// the running batch's items (`done`/`failed`/`removed` flags), the
+/// pending segments, staged files, or the run state itself. Everything
+/// else — progress ticks, quality-search statuses, scans of new picks,
+/// convert/optimize runs, tool probes — leaves the queue untouched, so
+/// the crash-recovery file is not rebuilt for them.
+fn changes_queue(msg: &JobMsg) -> bool {
+    matches!(
+        msg,
+        JobMsg::ProbeOne { .. }
+            | JobMsg::QueueRestored { .. }
+            | JobMsg::ExecFileDone { .. }
+            | JobMsg::ExecNoGain { .. }
+            | JobMsg::ExecSkipped { .. }
+            | JobMsg::ExecAborted { .. }
+            | JobMsg::ExecUserSkip { .. }
+            | JobMsg::ExecDone { .. }
+            | JobMsg::ExecError { .. }
+    )
 }
 
 fn apply_msg_inner(s: &mut AppState, msg: JobMsg) {
@@ -2035,6 +2137,7 @@ fn apply_msg_inner(s: &mut AppState, msg: JobMsg) {
             done,
             total,
             file,
+            already_processed,
             err,
         } => {
             if gen != s.scan_gen {
@@ -2048,7 +2151,12 @@ fn apply_msg_inner(s: &mut AppState, msg: JobMsg) {
                 // mirror set: a 5,000-file folder scanned linear-dedupe
                 // per arrival was ~12M path comparisons.
                 if !s.file_set.contains(&f.path) {
-                    if s.skip_processed && crate::persist::was_processed(&f.path) {
+                    // The verdict arrived with the probe (resolved
+                    // off-thread): no disk access under the state lock
+                    // here. The live setting still gates it, so an
+                    // uncheck mid-scan admits files scanned under the
+                    // old decision.
+                    if s.skip_processed && already_processed {
                         // Same path, size and mtime as a successful run:
                         // don't feed it through another lossy encode.
                         s.history_skipped += 1;
@@ -2167,6 +2275,12 @@ fn apply_msg_inner(s: &mut AppState, msg: JobMsg) {
                     "Restored {restored} unfinished file(s){extra}. Press Resume queue."
                 ));
             }
+        }
+        JobMsg::HistoryCount(n) => {
+            // Delivered by the warmup worker; the header badge starts at
+            // zero for one brief moment instead of parsing the whole
+            // ledger on the first paint.
+            s.history_count = n;
         }
         JobMsg::ExecWarn { msg } => s.push_log(msg),
         JobMsg::ExecSearchingQuality { job, name } => {
@@ -2775,11 +2889,19 @@ fn apply_msg_inner(s: &mut AppState, msg: JobMsg) {
             s.ffmpeg_fetch_pct = 0.0;
             match r {
                 Ok(p) => {
-                    // Re-check through the same path the app uses (sidecar
-                    // resolution now finds the downloaded copies).
-                    s.ffmpeg_ok = tool_ok("ffmpeg");
-                    s.ffprobe_ok = tool_ok("ffprobe");
                     s.push_log(format!("FFmpeg downloaded to {p} — ready."));
+                    // Re-check through the same path the app uses (sidecar
+                    // resolution now finds the downloaded copies) — but on
+                    // a worker: two process spawns must never freeze the
+                    // UI coroutine that applies this message. The flags
+                    // correct themselves via the same message startup uses.
+                    if let Some(tx) = s.job_tx.clone() {
+                        thread::spawn(move || {
+                            let ffmpeg = tool_ok("ffmpeg");
+                            let ffprobe = tool_ok("ffprobe");
+                            send(&tx, JobMsg::ToolsChecked { ffmpeg, ffprobe });
+                        });
+                    }
                 }
                 Err(e) => {
                     s.push_log(format!("ERROR: ffmpeg download failed: {e}"));

@@ -56,10 +56,14 @@ fn main() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // The debounced saver may still be sleeping on the user's last
-        // change; keep it before the process goes down.
+        // change; keep it before the process goes down. (Also drains the
+        // log writer's queue.)
         crate::persist::flush();
         let bt = std::backtrace::Backtrace::force_capture();
         shrinkr_core::log::to_file(&format!("PANIC: {info}\n{bt}"));
+        // The panic line above was only queued: force it onto the disk
+        // before the default hook tears the process down.
+        shrinkr_core::log::flush();
         default_hook(info);
     }));
     if let Some(path) = shrinkr_core::log::log_file() {
@@ -246,7 +250,10 @@ fn App() -> Element {
         if let Some(saved) = persist::load() {
             saved.apply(&mut initial);
         }
-        initial.history_count = persist::history_count();
+        // The history count is NOT loaded here: counting means parsing
+        // the whole `history.json` (potentially ~1 MB / 5,000 entries),
+        // which used to sit on the first paint's critical path. The
+        // warmup worker delivers it via JobMsg::HistoryCount.
         if let Some(snapshot) = &queue_for_initial {
             initial.queue_restoring = true;
             initial.push_log(format!(
@@ -612,9 +619,32 @@ fn update_clicked(mut state: Signal<AppState>) {
     crate::jobs::start_update_install(pump_tx(&state), env!("CARGO_PKG_VERSION").to_string());
 }
 
+// One visible running-row: real index (for the queue's own bookkeeping),
+// the item, and its skip verdict.
+type RunRow = (usize, crate::state::ExecItem, bool);
+// One visible waiting-row: file name, resolution label, path, skipped.
+type WaitRow = (String, String, std::path::PathBuf, bool);
+
 #[component]
 fn Sidebar() -> Element {
     let mut state = use_context::<Signal<AppState>>();
+    // Window over the run-queue list (running rows, then waiting rows):
+    // a 5,000-file batch must not put 5,000 Progress bars and their
+    // closures in the tree at progress-tick rate.
+    let mut run_top = use_signal(|| 0usize);
+    let mut idle_top = use_signal(|| 0usize);
+    use_effect(move || {
+        let s = state.read();
+        let empty = s.exec_items.is_empty() && s.pending.is_empty();
+        let idle_empty = s.pending.is_empty();
+        drop(s);
+        if empty && *run_top.peek() != 0 {
+            run_top.set(0);
+        }
+        if idle_empty && *idle_top.peek() != 0 {
+            idle_top.set(0);
+        }
+    });
     let s = state.read();
     let files_summary = crate::sidebar_summary(&s);
     // Codec circles' checked state (unchecked = muted): the rows read it
@@ -639,54 +669,81 @@ fn Sidebar() -> Element {
     let exec_done = s.exec_done();
     let exec_total = s.exec_total;
     let exec_overall = s.exec_overall();
-    let exec_items = s.exec_items.clone();
     // Live queue ETA + size estimate: the running batch plus every
     // waiting segment. Both grow when files are queued mid-run, since
     // these reads happen on the render that applies the addition.
     let queue_eta = s.queue_remaining_secs();
     let queue_size = s.queue_size_estimate();
-    // The run's skip set (paths the user skipped or deleted from the
-    // queue): rows read their "skipped" badge from it, so a click shows
-    // on the next frame without waiting for the worker's confirmation
-    // message. Cloning the whole set per render (a fresh HashSet of every
-    // queued path, under the workers' lock) is replaced by two boolean
-    // vectors resolved inside one short lock scope.
-    let (exec_skipped, pending_skipped): (Vec<bool>, Vec<bool>) = {
+    // Windowed slices for the two queue views (never co-rendered): the
+    // mid-run box (running rows, then waiting rows) while a batch
+    // executes, and the idle restored-queue box (waiting rows only)
+    // otherwise. Only the visible slice is cloned — a 5,000-file batch
+    // used to deep-clone every item plus two full bool vectors per
+    // progress tick.
+    let exec_len = s.exec_items.len();
+    let pending_total: usize = s.pending.iter().map(|seg| seg.files.len()).sum();
+    let run_rows = exec_len + pending_total;
+    let run_win = if executing {
+        list_window(run_rows, run_top(), RUN_ROWS_VISIBLE, RUN_ROW_H)
+    } else {
+        ListWindow::default()
+    };
+    let idle_win = if !executing {
+        list_window(pending_total, idle_top(), RUN_ROWS_VISIBLE, RUN_ROW_H)
+    } else {
+        ListWindow::default()
+    };
+    let (exec_rows, pending_rows, waiting): (Vec<RunRow>, Vec<WaitRow>, usize) = {
+        // The run's skip set (paths the user skipped or deleted from
+        // the queue): rows read their "skipped" badge from it, so a
+        // click shows on the next frame without waiting for the
+        // worker's confirmation message. Resolved inside one short lock
+        // scope; the skipped/waiting counts walk the whole queue
+        // without allocating, and only the visible rows materialize.
         let guard = s.exec_skips.as_ref().and_then(|m| m.lock().ok());
         let in_set = |p: &std::path::Path| guard.as_ref().is_some_and(|g| g.contains(p));
-        (
-            s.exec_items.iter().map(|i| in_set(&i.path)).collect(),
-            s.pending
-                .iter()
-                .flat_map(|seg| seg.files.iter())
-                .map(|f| in_set(&f.path))
-                .collect(),
-        )
-    };
-    // Files already waiting behind the running batch (queued via the
-    // Queue button or committed with Add to queue). They live in
-    // `pending` until the batch drains, and must be visible here —
-    // otherwise a fully-queued run reads as nothing happening. A skipped
-    // one stays in its segment (it proves the decision to the user) but
-    // no longer counts as waiting.
-    let pending_files: Vec<(String, String, std::path::PathBuf, bool)> = s
-        .pending
-        .iter()
-        .flat_map(|seg| seg.files.iter())
-        .zip(&pending_skipped)
-        .map(|(f, skipped)| {
+        let exec_rows: Vec<RunRow> = (run_win.start.min(exec_len)..run_win.end.min(exec_len))
+            .map(|i| {
+                let item = s.exec_items[i].clone();
+                let skipped = in_set(&item.path);
+                (i, item, skipped)
+            })
+            .collect();
+        // Which pending rows the active window shows.
+        let (p_lo, p_hi) = if executing {
             (
-                f.path
-                    .file_name()
-                    .and_then(|x| x.to_str())
-                    .unwrap_or("?")
-                    .to_string(),
-                f.res_label(),
-                f.path.clone(),
-                *skipped,
+                run_win.start.saturating_sub(exec_len),
+                run_win.end.saturating_sub(exec_len).min(pending_total),
             )
-        })
-        .collect();
+        } else {
+            (
+                idle_win.start.min(pending_total),
+                idle_win.end.min(pending_total),
+            )
+        };
+        let mut pending_rows = Vec::with_capacity(p_hi.saturating_sub(p_lo));
+        let mut waiting = 0usize;
+        let mut idx = 0usize;
+        for seg in &s.pending {
+            for f in &seg.files {
+                let sk = in_set(&f.path);
+                if !sk {
+                    waiting += 1;
+                }
+                if idx >= p_lo && idx < p_hi {
+                    let name = f
+                        .path
+                        .file_name()
+                        .and_then(|x| x.to_str())
+                        .unwrap_or("?")
+                        .to_string();
+                    pending_rows.push((name, f.res_label(), f.path.clone(), sk));
+                }
+                idx += 1;
+            }
+        }
+        (exec_rows, pending_rows, waiting)
+    };
     // Mid-run scan results staged for the pick→settings→Add-to-queue
     // flow: visible in the library, not yet committed to the queue.
     let staged_files: Vec<(String, String, std::path::PathBuf)> = s
@@ -709,7 +766,6 @@ fn Sidebar() -> Element {
     // button): below-threshold files count too — the click is explicit.
     let n_queueable = s.queueable().len();
     drop(s);
-    let waiting = pending_files.iter().filter(|(.., sk)| !*sk).count();
     let mut progress_label = format!(
         "Working {exec_done}/{exec_total} — {:.0}%",
         exec_overall * 100.0
@@ -827,15 +883,40 @@ fn Sidebar() -> Element {
                             "Restoring queue."
                         }
                     }
-                    if !pending_files.is_empty() {
+                    if pending_total > 0 {
                         div { class: "flex flex-col gap-2 rounded-md border border-border p-2",
                             p { class: "text-xs font-semibold", "Restored queue ({waiting})" }
-                            div { class: "flex max-h-40 flex-col gap-1 overflow-y-auto",
-                                for (p_name , p_res , p_path , p_skipped) in pending_files {
+                            div {
+                                id: "idle-rows",
+                                class: "flex max-h-40 flex-col overflow-y-auto",
+                                onscroll: move |_| {
+                                    spawn_coalesced_eval(
+                                        &IDLE_SCROLL_EVAL,
+                                        &IDLE_SCROLL_PENDING,
+                                        50,
+                                        move || async move {
+                                            let script = format!(
+                                                "const el = document.getElementById('idle-rows'); \
+                                                 if (!el) {{ dioxus.send(0); }} else {{ \
+                                                 dioxus.send(Math.floor(el.scrollTop / {RUN_ROW_H})); }}"
+                                            );
+                                            let mut eval = document::eval(&script);
+                                            if let Ok(row) = eval.recv::<usize>().await {
+                                                if *idle_top.peek() != row {
+                                                    idle_top.set(row);
+                                                }
+                                            }
+                                        },
+                                    );
+                                },
+                                div { style: "height: {idle_win.pad_top}px" }
+                                for (p_name , p_res , p_path , p_skipped) in pending_rows {
                                     {
                                         let p_del = p_path.clone();
                                         rsx! {
-                                            div { class: "flex items-center gap-2",
+                                            div {
+                                                class: "flex items-center gap-2 overflow-hidden",
+                                                style: "height: {RUN_ROW_H}px",
                                                 span { class: "min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground/80", "{p_name}" }
                                                 if p_res != "?" {
                                                     span { class: "shrink-0 text-xs text-muted-foreground/60", "{p_res}" }
@@ -860,6 +941,7 @@ fn Sidebar() -> Element {
                                         }
                                     }
                                 }
+                                div { style: "height: {idle_win.pad_bottom}px" }
                             }
                             Button {
                                 variant: ButtonVariant::Default,
@@ -899,12 +981,37 @@ fn Sidebar() -> Element {
                         }
                     }
                     p { class: "text-xs font-semibold", "Per-file progress ({exec_done}/{exec_total})" }
-                    div { class: "flex max-h-40 flex-col gap-2 overflow-y-auto",
-                        for (row , item) in exec_items.iter().enumerate() {
+                    div {
+                        id: "run-rows",
+                        class: "flex max-h-40 flex-col overflow-y-auto",
+                        onscroll: move |_| {
+                            spawn_coalesced_eval(
+                                &RUN_SCROLL_EVAL,
+                                &RUN_SCROLL_PENDING,
+                                50,
+                                move || async move {
+                                    let script = format!(
+                                        "const el = document.getElementById('run-rows'); \
+                                         if (!el) {{ dioxus.send(0); }} else {{ \
+                                         dioxus.send(Math.floor(el.scrollTop / {RUN_ROW_H})); }}"
+                                    );
+                                    let mut eval = document::eval(&script);
+                                    if let Ok(row) = eval.recv::<usize>().await {
+                                        if *run_top.peek() != row {
+                                            run_top.set(row);
+                                        }
+                                    }
+                                },
+                            );
+                        },
+                        // Proportional spacers + only the rows around the
+                        // scroll position, exactly like the windowed
+                        // Optimize/History lists.
+                        div { style: "height: {run_win.pad_top}px" }
+                        for (_row , item , skipped) in exec_rows {
                             {
                                 // Deleted from the queue before its turn: gone
                                 // from the panel (the log line remembers it).
-                                let skipped = exec_skipped[row];
                                 let path = item.path.clone();
                                 // One PathBuf clone per control: the move
                                 // closures each own their file target.
@@ -914,7 +1021,9 @@ fn Sidebar() -> Element {
                                 let actionable = !item.done && !item.failed && item.frac == 0.0;
                                 rsx! {
                                     if !item.removed {
-                                        div { class: "flex flex-col gap-1",
+                                        div {
+                                            class: "flex flex-col gap-1 overflow-hidden",
+                                            style: "height: {RUN_ROW_H}px",
                                             div { class: "flex items-center gap-2",
                                                 span { class: "min-w-0 flex-1 truncate font-mono text-xs", "{item.name}" }
                                                 if item.res != "?" {
@@ -949,13 +1058,15 @@ fn Sidebar() -> Element {
                         // Same row but with no bar: they start when the
                         // current batch drains (logs say when each joined).
                         // Skip/delete act straight on the waiting list.
-                        for (p_name , p_res , p_path , p_skipped) in pending_files {
+                        for (p_name , p_res , p_path , p_skipped) in pending_rows {
                             {
                                 // One PathBuf clone per control: the move
                                 // closures each own their file target.
                                 let p_del = p_path.clone();
                                 rsx! {
-                                    div { class: "flex flex-col gap-1",
+                                    div {
+                                        class: "flex flex-col gap-1 overflow-hidden",
+                                        style: "height: {RUN_ROW_H}px",
                                         div { class: "flex items-center gap-2",
                                             span { class: "min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground/60", "{p_name}" }
                                             if p_res != "?" {
@@ -983,12 +1094,18 @@ fn Sidebar() -> Element {
                                 }
                             }
                         }
+                        // Bottom spacer closes the run-queue window; staged
+                        // rows sit below it (user-bounded list, one row per
+                        // mid-run pick since the batch started).
+                        div { style: "height: {run_win.pad_bottom}px" }
                         // Mid-run picks scanned into the library but not
                         // yet committed: they queue only via the button
                         // below, with the settings picked at that moment.
                         // Deleting here just leaves staging.
                         for (s_name , s_res , s_path) in staged_files {
-                            div { class: "flex flex-col gap-1",
+                            div {
+                                class: "flex flex-col gap-1 overflow-hidden",
+                                style: "height: {RUN_ROW_H}px",
                                 div { class: "flex items-center gap-2",
                                     span { class: "min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground/60", "{s_name}" }
                                     if s_res != "?" {
@@ -1377,6 +1494,18 @@ fn ShrinkEmpty() -> Element {
 #[component]
 fn PipelineCard() -> Element {
     let mut state = use_context::<Signal<AppState>>();
+    // Live drag values for the four sliders: a range input fires `input`
+    // per drag step but commits `change` only on release. Writing state
+    // per step used to invalidate the plan cache and re-run the
+    // whole-library estimate mid-gesture. The drag signal keeps the
+    // thumb and badge live (a state-free re-render, so the plan cache
+    // stays hit); the commit lands once per gesture via `onchange`.
+    // Signals are cleared on commit, so only an in-flight gesture can
+    // shadow state.
+    let mut cq_drag = use_signal(|| None::<f64>);
+    let mut image_cq_drag = use_signal(|| None::<f64>);
+    let mut min_saving_drag = use_signal(|| None::<f64>);
+    let mut parallel_drag = use_signal(|| None::<f64>);
     let s = state.read();
     let preserve_quality = s.preserve_quality;
     let backend = s.backend;
@@ -1420,19 +1549,37 @@ fn PipelineCard() -> Element {
     let n_eligible = s.eligible().len();
     let n_retry = s.retry_files().len();
     drop(s);
+    // Badges follow the drag (not just the committed state) so the
+    // number under the user's finger is live.
     let cq_label = if preserve_quality {
         "Auto".to_string()
     } else {
-        format!("{cq}")
+        let shown = cq_drag().map(|v| v.clamp(18.0, 40.0) as u32).unwrap_or(cq);
+        format!("{shown}")
     };
-    let image_cq_label = format!("{image_cq}");
+    let image_cq_label = format!(
+        "{}",
+        image_cq_drag()
+            .map(|v| (58.0 - v).clamp(18.0, 40.0) as u32)
+            .unwrap_or(image_cq)
+    );
     let image_quality_note = format!(
         "Maps to JPEG q{} / WebP q{} — lower = smaller files.",
         jpeg_q_for(image_cq),
         webp_quality_for(image_cq)
     );
-    let saving_label = format!("{min_saving:.0}");
-    let parallel_label = format!("{parallel}");
+    let saving_label = format!(
+        "{:.0}",
+        min_saving_drag()
+            .map(|v| v.clamp(0.0, 30.0))
+            .unwrap_or(min_saving)
+    );
+    let parallel_label = format!(
+        "{}",
+        parallel_drag()
+            .map(|v| v.clamp(1.0, 4.0) as usize)
+            .unwrap_or(parallel)
+    );
     let process_label = format!("Process {n_eligible} file(s)");
     let retry_file_word = if n_retry == 1 { "file" } else { "files" };
     let estimate_label = (est_in > 0).then(|| {
@@ -1698,9 +1845,17 @@ fn PipelineCard() -> Element {
                                 min: 18.0,
                                 max: 40.0,
                                 step: 1.0,
-                                value: cq as f64,
+                                // The drag value only shadows state while
+                                // the control can actually be dragged.
+                                value: cq_drag().filter(|_| !preserve_quality).unwrap_or(cq as f64),
                                 disabled: preserve_quality,
                                 oninput: move |e: FormEvent| {
+                                    if let Ok(v) = e.value().parse::<f64>() {
+                                        cq_drag.set(Some(v));
+                                    }
+                                },
+                                onchange: move |e: FormEvent| {
+                                    cq_drag.set(None);
                                     if let Ok(v) = e.value().parse::<f64>() {
                                         state.write().cq = v.clamp(18.0, 40.0) as u32;
                                     }
@@ -1777,10 +1932,17 @@ fn PipelineCard() -> Element {
                                         min: 18.0,
                                         max: 40.0,
                                         step: 1.0,
-                                        value: 58.0 - image_cq as f64,
+                                        value: image_cq_drag().unwrap_or(58.0 - image_cq as f64),
                                         oninput: move |e: FormEvent| {
                                             if let Ok(v) = e.value().parse::<f64>() {
-                                                state.write().image_cq = (58.0 - v).clamp(18.0, 40.0) as u32;
+                                                image_cq_drag.set(Some(v));
+                                            }
+                                        },
+                                        onchange: move |e: FormEvent| {
+                                            image_cq_drag.set(None);
+                                            if let Ok(v) = e.value().parse::<f64>() {
+                                                state.write().image_cq =
+                                                    (58.0 - v).clamp(18.0, 40.0) as u32;
                                             }
                                         },
                                     }
@@ -1842,9 +2004,17 @@ fn PipelineCard() -> Element {
                                     min: 0.0,
                                     max: 30.0,
                                     step: 1.0,
-                                    value: min_saving,
+                                    value: min_saving_drag()
+                                        .filter(|_| skip_efficient && !audio_only)
+                                        .unwrap_or(min_saving),
                                     disabled: audio_only || !skip_efficient,
                                     oninput: move |e: FormEvent| {
+                                        if let Ok(v) = e.value().parse::<f64>() {
+                                            min_saving_drag.set(Some(v));
+                                        }
+                                    },
+                                    onchange: move |e: FormEvent| {
+                                        min_saving_drag.set(None);
                                         if let Ok(v) = e.value().parse::<f64>() {
                                             state.write().min_saving_pct = v.clamp(0.0, 30.0);
                                         }
@@ -1864,8 +2034,14 @@ fn PipelineCard() -> Element {
                                     min: 1.0,
                                     max: 4.0,
                                     step: 1.0,
-                                    value: parallel as f64,
+                                    value: parallel_drag().unwrap_or(parallel as f64),
                                     oninput: move |e: FormEvent| {
+                                        if let Ok(v) = e.value().parse::<f64>() {
+                                            parallel_drag.set(Some(v));
+                                        }
+                                    },
+                                    onchange: move |e: FormEvent| {
+                                        parallel_drag.set(None);
                                         if let Ok(v) = e.value().parse::<f64>() {
                                             state.write().parallel = v.clamp(1.0, 4.0) as usize;
                                         }
@@ -2066,12 +2242,21 @@ fn GoalPicker() -> Element {
                                 key: "{goal:?}",
                                 class: "{seg_cls}",
                                 onclick: move |_| {
-                                    let caps = shrinkr_core::hw::caps();
-                                    let (b, p, c) = goal.resolve(caps);
-                                    let mut w = state.write();
-                                    w.backend = b;
-                                    w.nvenc_preset = p;
-                                    w.cq = c;
+                                    // The state copy, never the core
+                                    // OnceLock: `hw::caps()` runs ffmpeg
+                                    // probes and trial encodes (a hung
+                                    // driver: up to 80 s), so a click
+                                    // before detection lands must not
+                                    // block the UI thread. It reads as a
+                                    // no-op until caps arrive.
+                                    let caps = state.read().caps;
+                                    if let Some(caps) = caps {
+                                        let (b, p, c) = goal.resolve(caps);
+                                        let mut w = state.write();
+                                        w.backend = b;
+                                        w.nvenc_preset = p;
+                                        w.cq = c;
+                                    }
                                 },
                                 span { class: "font-medium", "{goal.label()}" }
                                 span { class: "{sub_cls}",
@@ -2228,6 +2413,15 @@ fn est_parts(reason: &str) -> Vec<(String, bool)> {
 #[component]
 fn EstimateCard() -> Element {
     let mut state = use_context::<Signal<AppState>>();
+    // Window over the plan list: a 5,000-file library must not render
+    // (and re-split into est_parts) thousands of rows at progress-tick
+    // rate inside the max-h-36 box.
+    let mut plan_top = use_signal(|| 0usize);
+    use_effect(move || {
+        if state.read().files.is_empty() && *plan_top.peek() != 0 {
+            plan_top.set(0);
+        }
+    });
     let s = state.read();
     let elig_idx = s.eligible();
     let elig = elig_idx.len();
@@ -2270,9 +2464,15 @@ fn EstimateCard() -> Element {
     } else {
         format!("About {:.1}h{warn_note}", secs / 3600.0)
     };
-    let rows: Vec<(String, String, String, String)> = s
-        .preflight_rows()
+    // Only the windowed slice is formatted: the full list used to be
+    // cloned, string-split and rendered every render.
+    let preflight = s.preflight_rows();
+    let plan_total = preflight.len();
+    let plan_win = list_window(plan_total, plan_top(), PLAN_ROWS_VISIBLE, PLAN_ROW_H);
+    let rows: Vec<(String, String, String, String, String)> = preflight
         .iter()
+        .take(plan_win.end)
+        .skip(plan_win.start)
         .map(|(name, res, verdict)| {
             // Warn rows are part of the run (they count as eligible) but
             // stand out from clean shrinks so the threshold is visible.
@@ -2287,7 +2487,10 @@ fn EstimateCard() -> Element {
             } else {
                 format!("{name} · {res}: ")
             };
-            (mark, label, reason.clone(), cls)
+            // The rendered row is single-line (fixed height keeps the
+            // window math exact); the full verdict rides the tooltip.
+            let tip = format!("{mark} {label}{reason}");
+            (mark, label, reason.clone(), cls, tip)
         })
         .collect();
     let target_text = s.target_text.clone();
@@ -2311,9 +2514,35 @@ fn EstimateCard() -> Element {
                         "Time estimates exclude the final quality check. Any result that fails it is discarded."
                     }
                 }
-                div { class: "mt-2 max-h-36 overflow-y-auto rounded-md border border-border p-2",
-                    for (mark , prefix , reason , cls) in rows {
-                        p { class: "{cls}",
+                div {
+                    id: "plan-rows",
+                    class: "mt-2 max-h-36 overflow-y-auto rounded-md border border-border p-2",
+                    onscroll: move |_| {
+                        spawn_coalesced_eval(
+                            &PLAN_SCROLL_EVAL,
+                            &PLAN_SCROLL_PENDING,
+                            50,
+                            move || async move {
+                                let script = format!(
+                                    "const el = document.getElementById('plan-rows'); \
+                                     if (!el) {{ dioxus.send(0); }} else {{ \
+                                     dioxus.send(Math.floor(el.scrollTop / {PLAN_ROW_H})); }}"
+                                );
+                                let mut eval = document::eval(&script);
+                                if let Ok(row) = eval.recv::<usize>().await {
+                                    if *plan_top.peek() != row {
+                                        plan_top.set(row);
+                                    }
+                                }
+                            },
+                        );
+                    },
+                    div { style: "height: {plan_win.pad_top}px" }
+                    for (mark , prefix , reason , cls , tip) in rows {
+                        p {
+                            class: "{cls} truncate whitespace-nowrap overflow-hidden",
+                            style: "height: {PLAN_ROW_H}px",
+                            title: "{tip}",
                             "{mark} {prefix}"
                             for (seg , hl) in est_parts(&reason) {
                                 if hl {
@@ -2324,6 +2553,7 @@ fn EstimateCard() -> Element {
                             }
                         }
                     }
+                    div { style: "height: {plan_win.pad_bottom}px" }
                 }
                 if has_video {
                     div { class: "mt-2",
@@ -2649,17 +2879,9 @@ fn run_batch(
     use shrinkr_core::ffmpeg::{build_args, command_line};
     use shrinkr_core::hw::caps;
     use shrinkr_core::pipeline::{plan_streams_with, select_levels_for_media};
-    if shrinkr_core::process::cmd("ffmpeg")
-        .arg("-version")
-        .output()
-        .is_err()
-    {
-        state.write().push_log(
-            "ERROR: ffmpeg not found — press Download FFmpeg in the header, or grab a release archive (FFmpeg is bundled)."
-                .into(),
-        );
-        return false;
-    }
+    // No ffmpeg preflight here: the exec worker checks on its own thread
+    // and reports through ExecError/ExecDone, so pressing Process never
+    // blocks the UI thread on a process spawn.
     let params = cfg.params;
     let keep_subs = cfg.keep_subs;
     let parallel = cfg.parallel;
@@ -3110,15 +3332,29 @@ fn BenchCard() -> Element {
 fn ConvertCard() -> Element {
     let mut state = use_context::<Signal<AppState>>();
     let parent = crate::dialog::DialogParent::capture(&dioxus::desktop::use_window());
+    // Window over the convert list: the rows carry a target picker and
+    // a per-file `feasible_options()` call (caps + allocations), so a
+    // 500-file drop used to rebuild all of them at progress-tick rate.
+    let mut conv_top = use_signal(|| 0usize);
+    use_effect(move || {
+        if state.read().convert_files.is_empty() && *conv_top.peek() != 0 {
+            conv_top.set(0);
+        }
+    });
     let s = state.read();
-    let files = s.convert_files.clone();
     let scanning = s.convert_scanning;
     let executing = s.convert_executing;
     let replace = s.convert_replace;
     let done = s.convert_done;
-    let total = files.len();
-    let ready = files.iter().filter(|f| f.runnable()).count();
+    let total = s.convert_files.len();
+    let ready = s.convert_files.iter().filter(|f| f.runnable()).count();
     let convert_caps_ready = s.convert_caps_ready;
+    // Windowed slice: only the visible rows are cloned (each row derives
+    // feasible options, so the cost follows the window, not the list).
+    let conv_win = list_window(total, conv_top(), CONVERT_ROWS_VISIBLE, CONVERT_ROW_H);
+    let rows: Vec<(usize, crate::state::ConvertItem)> = (conv_win.start..conv_win.end)
+        .map(|i| (i, s.convert_files[i].clone()))
+        .collect();
     drop(s);
     // One caps read, and only after the warmup thread has populated the
     // core OnceLock — this card mounts hidden on the first render, and a
@@ -3193,7 +3429,7 @@ fn ConvertCard() -> Element {
                         }
                         Button {
                             variant: ButtonVariant::Ghost,
-                            disabled: files.is_empty() || executing,
+                            disabled: total == 0 || executing,
                             onclick: move |_| {
                                 let mut w = state.write();
                                 if !w.convert_executing {
@@ -3210,9 +3446,32 @@ fn ConvertCard() -> Element {
                             "Collecting & probing…"
                         }
                     }
-                    if !files.is_empty() {
-                        div { class: "flex max-h-64 flex-col gap-2 overflow-y-auto",
-                            for (i , f) in files.iter().enumerate() {
+                    if total > 0 {
+                        div {
+                            id: "convert-rows",
+                            class: "flex max-h-64 flex-col overflow-y-auto",
+                            onscroll: move |_| {
+                                spawn_coalesced_eval(
+                                    &CONVERT_SCROLL_EVAL,
+                                    &CONVERT_SCROLL_PENDING,
+                                    50,
+                                    move || async move {
+                                        let script = format!(
+                                            "const el = document.getElementById('convert-rows'); \
+                                             if (!el) {{ dioxus.send(0); }} else {{ \
+                                             dioxus.send(Math.floor(el.scrollTop / {CONVERT_ROW_H})); }}"
+                                        );
+                                        let mut eval = document::eval(&script);
+                                        if let Ok(row) = eval.recv::<usize>().await {
+                                            if *conv_top.peek() != row {
+                                                conv_top.set(row);
+                                            }
+                                        }
+                                    },
+                                );
+                            },
+                            div { style: "height: {conv_win.pad_top}px" }
+                            for (i , f) in rows {
                                 {
                                     let name = f.name();
                                     let kind = f.kind.label().to_string();
@@ -3252,7 +3511,9 @@ fn ConvertCard() -> Element {
                                         })
                                         .collect();
                                     rsx! {
-                                        div { class: "flex flex-col gap-1 rounded-md border border-border p-2",
+                                        div {
+                                            class: "flex flex-col gap-1 overflow-hidden rounded-md border border-border p-2",
+                                            style: "height: {CONVERT_ROW_H}px",
                                             div { class: "flex items-center gap-2",
                                                 span { class: "min-w-0 flex-1 truncate font-mono text-xs", "{name}" }
                                                 Badge { variant: BadgeVariant::Secondary, "{kind}" }
@@ -3336,7 +3597,11 @@ fn ConvertCard() -> Element {
                                                     "✕"
                                                 }
                                             }
-                                            p { class: "text-xs text-muted-foreground", "{est}" }
+                                            p {
+                                                class: "truncate whitespace-nowrap text-xs text-muted-foreground",
+                                                title: "{est}",
+                                                "{est}"
+                                            }
                                             div { class: "flex items-center gap-2",
                                                 Progress { value: frac * 100.0 }
                                                 span { class: "shrink-0 text-xs text-muted-foreground", "{status}" }
@@ -3345,6 +3610,7 @@ fn ConvertCard() -> Element {
                                     }
                                 }
                             }
+                            div { style: "height: {conv_win.pad_bottom}px" }
                         }
                         label { class: "flex items-center gap-2 text-sm",
                             Checkbox {
@@ -3407,18 +3673,9 @@ fn convert_clicked(mut state: Signal<AppState>, tx: UnboundedSender<JobMsg>) {
         );
         return;
     }
-    if shrinkr_core::process::cmd("ffmpeg")
-        .arg("-version")
-        .output()
-        .is_err()
-    {
-        drop(s);
-        state.write().push_log(
-            "ERROR: ffmpeg not found — press Download FFmpeg in the header, or grab a release archive (FFmpeg is bundled)."
-                .into(),
-        );
-        return;
-    }
+    // No ffmpeg preflight here: the convert worker checks on its own
+    // thread and reports through ConvertError/ConvertDone, so pressing
+    // Convert never blocks the UI thread on a process spawn.
     let files = s.convert_files.clone();
     let replace = s.convert_replace;
     drop(s);
@@ -3579,6 +3836,20 @@ fn OptimizeCard() -> Element {
 /// Fixed row height of the optimize queue list, in CSS pixels. The
 /// windowing math below and the rendered row height share it.
 const OPTIMIZE_ROW_H: usize = 36;
+
+// Sidebar run queue: one text line (16) + gap-1 (4) + the h-2 Progress
+// bar (8). Uniform for waiting/staged rows too (extra bottom space keeps
+// today's gap rhythm) so the window math stays exact.
+const RUN_ROW_H: usize = 28;
+const RUN_ROWS_VISIBLE: usize = 5;
+// Estimate & plan rows: single-line text-xs rows (full verdict on the
+// tooltip) so the plan list windows like every other list.
+const PLAN_ROW_H: usize = 20;
+const PLAN_ROWS_VISIBLE: usize = 7;
+// Convert rows: bordered p-2 card with a header line (select height),
+// an estimate line and a progress line.
+const CONVERT_ROW_H: usize = 82;
+const CONVERT_ROWS_VISIBLE: usize = 3;
 /// Rows visible in the queue panel before it scrolls.
 const OPTIMIZE_ROWS_VISIBLE: usize = 10;
 
@@ -3590,7 +3861,7 @@ const HISTORY_ROWS_VISIBLE: usize = 12;
 /// Rows rendered for one scroll position in a fixed-height list, plus
 /// the spacer heights that keep the scrollbar proportional to the whole
 /// list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ListWindow {
     start: usize,
     end: usize,
@@ -3610,6 +3881,81 @@ fn list_window(total: usize, top_row: usize, rows_visible: usize, row_h: usize) 
         pad_bottom: (total - end) * row_h,
     }
 }
+
+/// Coalesce high-frequency `document::eval` storm sources: scroll events
+/// fire at display rate, and the log auto-scroll fires per appended line.
+/// The first event in a burst runs immediately; the rest within
+/// `interval_ms` fold into one trailing run so the final position always
+/// lands — a pure leading-edge gate would leave the last motion
+/// unrendered whenever scrolling halts inside the window. `last` and
+/// `pending` are one static pair per call site.
+///
+/// The trailing wake crosses from a plain timer thread (tokio's time
+/// driver is not part of the dioxus desktop runtime's feature set here)
+/// into the dioxus task via an unbounded channel; the eval itself always
+/// runs inside the dioxus context with the component's current signals.
+fn spawn_coalesced_eval<F, Fut>(
+    last: &'static std::sync::atomic::AtomicU64,
+    pending: &'static std::sync::atomic::AtomicBool,
+    interval_ms: u64,
+    run: F,
+) where
+    F: FnOnce() -> Fut + 'static,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
+    use std::sync::atomic::Ordering;
+    let now = now_ms();
+    if now.saturating_sub(last.load(Ordering::Relaxed)) >= interval_ms {
+        last.store(now, Ordering::Relaxed);
+        spawn(run());
+        return;
+    }
+    if !pending.swap(true, Ordering::Relaxed) {
+        // One short-lived timer thread per burst (a burst already means
+        // the user is actively scrolling): its send wakes the dioxus
+        // task, which clears the gate and runs the eval once, reading
+        // the freshest scroll position.
+        let (tx, mut rx) = futures_channel::mpsc::unbounded::<()>();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(interval_ms));
+            let _ = tx.unbounded_send(());
+        });
+        spawn(async move {
+            let _ = rx.next().await;
+            pending.store(false, Ordering::Relaxed);
+            last.store(now_ms(), Ordering::Relaxed);
+            run().await;
+        });
+    }
+}
+
+// One gate pair per eval storm site (scroll position readers and the log
+// auto-scroll): shared pairs would let one list's scrolling throttle
+// another's updates.
+static OPT_SCROLL_EVAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OPT_SCROLL_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static HIST_SCROLL_EVAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HIST_SCROLL_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static RUN_SCROLL_EVAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RUN_SCROLL_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static IDLE_SCROLL_EVAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static IDLE_SCROLL_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static PLAN_SCROLL_EVAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLAN_SCROLL_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static CONVERT_SCROLL_EVAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CONVERT_SCROLL_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static LOG_SCROLL_EVAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LOG_SCROLL_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static LOG_AUTOSCROLL_EVAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LOG_AUTOSCROLL_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn optimize_window(total: usize, top_row: usize) -> ListWindow {
     list_window(total, top_row, OPTIMIZE_ROWS_VISIBLE, OPTIMIZE_ROW_H)
@@ -3663,19 +4009,24 @@ fn OptimizeFilesCard() -> Element {
                     class: "overflow-y-auto rounded-md border border-border",
                     style: "height: {list_height}px",
                     onscroll: move |_| {
-                        spawn(async move {
-                            let script = format!(
-                                "const el = document.getElementById('optimize-files'); \
-                                 if (!el) {{ dioxus.send(0); }} else {{ \
-                                 dioxus.send(Math.floor(el.scrollTop / {OPTIMIZE_ROW_H})); }}"
-                            );
-                            let mut eval = document::eval(&script);
-                            if let Ok(row) = eval.recv::<usize>().await {
-                                if *top_row.peek() != row {
-                                    top_row.set(row);
+                        spawn_coalesced_eval(
+                            &OPT_SCROLL_EVAL,
+                            &OPT_SCROLL_PENDING,
+                            50,
+                            move || async move {
+                                let script = format!(
+                                    "const el = document.getElementById('optimize-files'); \
+                                     if (!el) {{ dioxus.send(0); }} else {{ \
+                                     dioxus.send(Math.floor(el.scrollTop / {OPTIMIZE_ROW_H})); }}"
+                                );
+                                let mut eval = document::eval(&script);
+                                if let Ok(row) = eval.recv::<usize>().await {
+                                    if *top_row.peek() != row {
+                                        top_row.set(row);
+                                    }
                                 }
-                            }
-                        });
+                            },
+                        );
                     },
                     div { style: "height: {win.pad_top}px" }
                     for (i , f) in rows {
@@ -3892,19 +4243,24 @@ fn HistoryCard() -> Element {
                         class: "overflow-y-auto rounded-md border border-border",
                         style: "height: {list_height}px",
                         onscroll: move |_| {
-                            spawn(async move {
-                                let script = format!(
-                                    "const el = document.getElementById('history-list'); \
-                                     if (!el) {{ dioxus.send(0); }} else {{ \
-                                     dioxus.send(Math.floor(el.scrollTop / {HISTORY_ROW_H})); }}"
-                                );
-                                let mut eval = document::eval(&script);
-                                if let Ok(row) = eval.recv::<usize>().await {
-                                    if *top_row.peek() != row {
-                                        top_row.set(row);
+                            spawn_coalesced_eval(
+                                &HIST_SCROLL_EVAL,
+                                &HIST_SCROLL_PENDING,
+                                50,
+                                move || async move {
+                                    let script = format!(
+                                        "const el = document.getElementById('history-list'); \
+                                         if (!el) {{ dioxus.send(0); }} else {{ \
+                                         dioxus.send(Math.floor(el.scrollTop / {HISTORY_ROW_H})); }}"
+                                    );
+                                    let mut eval = document::eval(&script);
+                                    if let Ok(row) = eval.recv::<usize>().await {
+                                        if *top_row.peek() != row {
+                                            top_row.set(row);
+                                        }
                                     }
-                                }
-                            });
+                                },
+                            );
                         },
                         div { style: "height: {win.pad_top}px" }
                         for (name , folder , tooltip , size , age) in rows {
@@ -4052,16 +4408,23 @@ fn LogCard() -> Element {
     let mut at_bottom = use_signal(|| true);
     let stuck = at_bottom();
     // Follow new lines only while pinned — never yank the scroll out from
-    // under someone reading history mid-run.
+    // under someone reading history mid-run. One eval per burst of log
+    // lines instead of one per line: the trailing edge always lands on
+    // the newest entry.
     use_effect(move || {
         let _ = state.read().log.len();
         if *at_bottom.peek() {
-            spawn(async move {
-                let _ = document::eval(
-                    "const el = document.getElementById('log-scroll'); if (el) el.scrollTop = el.scrollHeight;",
-                )
-                .await;
-            });
+            spawn_coalesced_eval(
+                &LOG_AUTOSCROLL_EVAL,
+                &LOG_AUTOSCROLL_PENDING,
+                50,
+                move || async move {
+                    let _ = document::eval(
+                        "const el = document.getElementById('log-scroll'); if (el) el.scrollTop = el.scrollHeight;",
+                    )
+                    .await;
+                },
+            );
         }
     });
     rsx! {
@@ -4125,18 +4488,23 @@ fn LogCard() -> Element {
                         // Read the live scroll position out of the DOM and
                         // mirror it into the pin signal (write only on flip
                         // so scroll-storms don't spam renders).
-                        spawn(async move {
-                            let mut eval = document::eval(
-                                "const el = document.getElementById('log-scroll'); \
-                                 if (!el) { dioxus.send(true); } else { \
-                                 dioxus.send((el.scrollHeight - el.scrollTop - el.clientHeight) < 48); }",
-                            );
-                            if let Ok(near) = eval.recv::<bool>().await {
-                                if *at_bottom.peek() != near {
-                                    at_bottom.set(near);
+                        spawn_coalesced_eval(
+                            &LOG_SCROLL_EVAL,
+                            &LOG_SCROLL_PENDING,
+                            50,
+                            move || async move {
+                                let mut eval = document::eval(
+                                    "const el = document.getElementById('log-scroll'); \
+                                     if (!el) { dioxus.send(true); } else { \
+                                     dioxus.send((el.scrollHeight - el.scrollTop - el.clientHeight) < 48); }",
+                                );
+                                if let Ok(near) = eval.recv::<bool>().await {
+                                    if *at_bottom.peek() != near {
+                                        at_bottom.set(near);
+                                    }
                                 }
-                            }
-                        });
+                            },
+                        );
                     },
                     for entry in entries {
                         LogLine { entry }

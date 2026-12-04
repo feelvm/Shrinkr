@@ -1066,8 +1066,9 @@ pub fn tool_ok(prog: &str) -> bool {
 /// fingerprints, so any knob or library change recomputes once; progress
 /// ticks change neither and hit the cache.
 pub(crate) struct EstCache {
-    /// `(settings fingerprint, library fingerprint, caps known)`.
-    key: (u64, u64, bool),
+    /// `(settings fingerprint, library fingerprint, caps known, queue
+    /// fingerprint)`.
+    key: (u64, u64, bool, u64),
     /// Eligible (shrink-verdict) library indices.
     pub eligible: Arc<Vec<usize>>,
     /// `(shrink, warned, skipped)` over the probed library.
@@ -1079,6 +1080,10 @@ pub(crate) struct EstCache {
     /// Per-goal segment estimates (`Fastest/Balanced/Smallest`), `None`
     /// until GPU detection lands (goal resolution reads caps).
     pub goals: Option<[GoalEstimate; 3]>,
+    /// Library files still addable to the running batch — same verdict
+    /// `queueable()` used to recompute per render over the whole library
+    /// (O(files) preflights × ~7 renders/s mid-run).
+    pub queueable: Arc<Vec<usize>>,
 }
 
 impl AppState {
@@ -1217,29 +1222,11 @@ impl AppState {
     /// with it), so a mid-run slider change can't smuggle a file in that
     /// the chain's preflight would then reject for a different reason.
     /// Files already queued, staged for the queue, or already in the
-    /// running batch are excluded by path.
-    pub fn queueable(&self) -> Vec<usize> {
-        let (p, t) = match self.exec_cfg.as_ref() {
-            Some(cfg) => (cfg.params.clone(), cfg.threshold),
-            None => (self.est_params(), self.threshold()),
-        };
-        let queued: std::collections::HashSet<_> = self
-            .pending
-            .iter()
-            .flat_map(|seg| seg.files.iter().map(|f| f.path.clone()))
-            .chain(self.staged.iter().map(|f| f.path.clone()))
-            .chain(self.exec_items.iter().map(|i| i.path.clone()))
-            .collect();
-        self.files
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| {
-                !self.muted_codecs.contains(&f.vcodec)
-                    && !queued.contains(&f.path)
-                    && preflight_auto_with(f, &p, t, ThresholdPolicy::Warn).will_shrink()
-            })
-            .map(|(i, _)| i)
-            .collect()
+    /// running batch are excluded by path. Cached with the rest of the
+    /// plan: this used to re-run a full-library preflight on every
+    /// render while a batch streamed progress.
+    pub fn queueable(&self) -> Arc<Vec<usize>> {
+        Arc::clone(&self.cached().queueable)
     }
 
     /// Total files waiting across queue segments — the number the run
@@ -1526,7 +1513,12 @@ impl AppState {
 
     /// The cached plan (recomputed when its key moved).
     fn cached(&self) -> std::sync::Arc<EstCache> {
-        let key = (self.settings_fp(), self.files_fp(), self.caps.is_some());
+        let key = (
+            self.settings_fp(),
+            self.files_fp(),
+            self.caps.is_some(),
+            self.queue_fp(),
+        );
         let mut slot = self.est_cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = slot.as_ref() {
             if c.key == key {
@@ -1538,7 +1530,41 @@ impl AppState {
         cache
     }
 
-    fn compute_est_cache(&self, key: (u64, u64, bool)) -> EstCache {
+    /// Fingerprint over what `queueable` reads beyond the plan inputs:
+    /// the running batch's frozen settings (they decide which files
+    /// would join) and the shape of everything already queued (running
+    /// rows, pending segments, staged picks). Progress ticks change none
+    /// of this; every real queue action changes a count, and the last
+    /// paths break length-coincidence ties the same way `files_fp`
+    /// does.
+    fn queue_fp(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        match self.exec_cfg.as_ref() {
+            Some(cfg) => {
+                true.hash(&mut h);
+                cfg.params.hash(&mut h);
+                cfg.threshold.to_bits().hash(&mut h);
+                cfg.threshold_policy.hash(&mut h);
+            }
+            None => false.hash(&mut h),
+        }
+        self.exec_items.len().hash(&mut h);
+        self.pending.len().hash(&mut h);
+        for seg in &self.pending {
+            seg.files.len().hash(&mut h);
+        }
+        self.staged.len().hash(&mut h);
+        if let Some(last) = self.exec_items.last() {
+            last.path.hash(&mut h);
+        }
+        if let Some(last) = self.staged.last() {
+            last.path.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn compute_est_cache(&self, key: (u64, u64, bool, u64)) -> EstCache {
         let p = self.est_params();
         let t = self.threshold();
         let policy = self.threshold_policy();
@@ -1583,6 +1609,34 @@ impl AppState {
                 })
                 .collect(),
         );
+        // Cached shape of the mid-run Queue button: files still addable
+        // to the running batch. Warn policy (the click is explicit), the
+        // running batch's frozen settings, minus everything already
+        // queued, staged or running by path.
+        let queueable: Arc<Vec<usize>> = Arc::new({
+            let (qp, qt) = match self.exec_cfg.as_ref() {
+                Some(cfg) => (cfg.params, cfg.threshold),
+                None => (p, t),
+            };
+            let queued: std::collections::HashSet<&std::path::Path> = self
+                .pending
+                .iter()
+                .flat_map(|seg| seg.files.iter().map(|f| f.path.as_path()))
+                .chain(self.staged.iter().map(|f| f.path.as_path()))
+                .chain(self.exec_items.iter().map(|i| i.path.as_path()))
+                .collect();
+            self.files
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| {
+                    !self.muted_codecs.contains(&f.vcodec) && !queued.contains(f.path.as_path())
+                })
+                .filter(|(_, f)| {
+                    preflight_auto_with(f, &qp, qt, ThresholdPolicy::Warn).will_shrink()
+                })
+                .map(|(i, _)| i)
+                .collect()
+        });
         let estimate = {
             let mut new_b = 0u64;
             let mut encode_work = 0.0;
@@ -1661,6 +1715,7 @@ impl AppState {
             preflight_rows,
             estimate,
             goals,
+            queueable,
         }
     }
 }
@@ -2037,7 +2092,7 @@ mod tests {
         s.muted_codecs.insert("h264".into());
         // Both run gates drop the muted codec.
         assert_eq!(*s.eligible(), vec![1]);
-        assert_eq!(s.queueable(), vec![1]);
+        assert_eq!(*s.queueable(), vec![1]);
         // The headline estimate covers exactly the unmuted bytes.
         let (total_b, _, _, _) = s.estimate();
         assert_eq!(total_b, s.files[1].bytes);
@@ -2096,7 +2151,7 @@ mod tests {
             "1920x1080".into(),
         ));
         // Only the untouched third file is addable.
-        assert_eq!(s.queueable(), vec![2]);
+        assert_eq!(*s.queueable(), vec![2]);
     }
 
     #[test]
@@ -2125,7 +2180,7 @@ mod tests {
         s.staged.push(second);
         // The staged file drops out; the untouched first and third files
         // stay addable via the Queue button.
-        assert_eq!(s.queueable(), vec![0, 2]);
+        assert_eq!(*s.queueable(), vec![0, 2]);
     }
 
     #[test]

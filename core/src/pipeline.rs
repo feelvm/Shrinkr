@@ -527,7 +527,7 @@ pub fn select_levels_for_media(mode: VideoBackend, caps: &HwCaps, media: &MediaF
 /// The GUI exposes this as the "Skip already-efficient files" checkbox:
 /// checked means below-threshold files are skipped; unchecked means they
 /// are still queued, but flagged as warnings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ThresholdPolicy {
     /// Skip estimates below the threshold (classic preflight).
     Skip,
@@ -603,7 +603,7 @@ pub fn x264_ratio_for(vcodec: &str) -> f64 {
 /// scale × audio plan. `EstParams` mirrors the GUI/CLI settings so the
 /// estimate always describes the job that would actually run.
 
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Hash, serde::Serialize, serde::Deserialize)]
 pub struct EstParams {
     /// Conservative video encode, protected audio, and a measured quality
     /// check before placement. The GUI searches stronger settings from

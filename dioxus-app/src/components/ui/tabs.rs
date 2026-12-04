@@ -128,6 +128,22 @@ pub fn TabsContent(
 ) -> Element {
     let TabsCtx { active } = use_context::<TabsCtx>();
     let is_active = active() == value;
+    // Lazy mount: a never-visited tab's children stay out of the tree
+    // entirely; once visited they stay mounted (CSS-hidden) so their
+    // local signals survive switching away. Before, every tab's content
+    // mounted at startup and re-rendered on every state change — at
+    // progress-tick rate that put three hidden cards' full render cost
+    // on the UI thread for nothing.
+    let mut mounted = use_signal(|| false);
+    let val = value.clone();
+    use_effect(move || {
+        if active() == val && !*mounted.peek() {
+            mounted.set(true);
+        }
+    });
+    if !is_active && !mounted() {
+        return rsx! {};
+    }
 
     let class = tw_merge!(
         "flex-1 text-sm outline-none",
