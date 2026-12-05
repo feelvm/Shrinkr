@@ -45,7 +45,8 @@ fn cli_help() -> String {
      \u{20}                      gracefully when this machine can't run them)\n\
      --min-saving <pct>        preflight skip threshold (default 10)\n\
      --target <400MB|2x|50%>  solve per-file quality for a size target\n\
-     --benchmark <file|dir>   run the capability-gated encoder matrix per input\n\
+     --benchmark <file|dir>   benchmark short samples from each input\n\
+     --bench-full             encode complete files for the benchmark\n\
      --bench-out <dir>        CSV + notes dir (default ./bench-out)\n\
      --cq <18-40>             quality: NVENC CQ / x264/x265 CRF / shared AV1 CQ\n\
      \u{20}                      (SVT-AV1 gets CRF = CQ + 12; default 28)\n\
@@ -88,6 +89,7 @@ fn parse_cli() -> i32 {
     let mut images_cli = true;
     let mut backend_cli = VideoBackend::Auto;
     let mut min_saving_cli = 10.0f64;
+    let mut bench_mode = bench::BenchMode::Sampled;
     let mut bench_out = String::from("bench-out");
     let mut cq: u32 = 28;
     let mut scale = ScalePolicy::Preserve;
@@ -180,6 +182,7 @@ fn parse_cli() -> i32 {
                     min_saving_cli = args[i].parse::<f64>().unwrap_or(10.0).clamp(0.0, 100.0);
                 }
             }
+            "--bench-full" => bench_mode = bench::BenchMode::Full,
             "--bench-out" => {
                 i += 1;
                 if i < args.len() {
@@ -305,6 +308,7 @@ fn parse_cli() -> i32 {
         return cli_benchmark(
             Path::new(&b),
             Path::new(&bench_out),
+            bench_mode,
             cq,
             scale,
             keep_subs,
@@ -429,13 +433,6 @@ fn cli_shrink(
     );
     let be = ffmpeg::FfmpegBackend;
     let cancel = Arc::new(AtomicBool::new(false));
-    let tmp_root = match ffmpeg::work_root() {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
-    };
     let mut failed = 0;
     let mut skipped_no_gain = 0;
     // CLI shrink uses the P5 default like the GUI default.
@@ -478,7 +475,21 @@ fn cli_shrink(
                 );
             }
         }
-        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
+        let staged = if dry_run {
+            None
+        } else {
+            match ffmpeg::stage_output(p) {
+                Ok(dir) => Some(dir),
+                Err(e) => {
+                    eprintln!("  FAIL: {e}");
+                    failed += 1;
+                    continue;
+                }
+            }
+        };
+        let tmp_root = staged
+            .as_ref()
+            .map_or_else(|| Path::new("."), |dir| dir.path());
         // Still-image branch: same preflight/verify/place contract, but a
         // dedicated encoder, temp extension and no target solve.
         if shrinkr_core::images::is_shrinkable_image(p) {
@@ -489,8 +500,7 @@ fn cli_shrink(
                     continue;
                 }
             };
-            let tmp_out = tmp_root.join(format!("{stem}-cli-{n}.{}", plan.target_ext));
-            let _ = std::fs::remove_file(&tmp_out);
+            let tmp_out = tmp_root.join(format!("output.{}", plan.target_ext));
             if plan.encoder == "jpegtran" {
                 println!("  cmd: jpegtran --optimize --progressive (lossless)");
             } else {
@@ -545,8 +555,7 @@ fn cli_shrink(
             }
             continue;
         }
-        let tmp_out = tmp_root.join(format!("{stem}-cli-{n}.mkv"));
-        let _ = std::fs::remove_file(&tmp_out);
+        let tmp_out = tmp_root.join("output.mkv");
         // Per-file target solve (after preflight, before the real encode).
         // Skipped under --dry-run: the solver runs trial encodes.
         let mut file_cq = cq;
@@ -597,7 +606,7 @@ fn cli_shrink(
                 NvencPreset::P5,
                 scale,
                 hw::caps(),
-                &tmp_root,
+                tmp_root,
                 &cancel,
             );
             grain_strength = choice.strength;
@@ -805,13 +814,6 @@ fn cli_optimize(
         return 0;
     }
     let cancel = Arc::new(AtomicBool::new(false));
-    let tmp_root = match ffmpeg::work_root() {
-        Ok(d) => d.join("optimize"),
-        Err(e) => {
-            eprintln!("{e}");
-            return 1;
-        }
-    };
     let mut failed = 0;
     let mut no_gain = 0;
     let mut saved = 0i64;
@@ -833,7 +835,7 @@ fn cli_optimize(
             let (inputs, out) = (&inputs, &out);
             let (next, failed_n, no_gain_n, saved_n, aborted) =
                 (&next, &failed_n, &no_gain_n, &saved_n, &aborted);
-            let (tmp_root, cancel) = (&tmp_root, &cancel);
+            let cancel = &cancel;
             scope.spawn(move || loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 if i >= inputs.len() || aborted.load(Ordering::Relaxed) {
@@ -841,15 +843,17 @@ fn cli_optimize(
                 }
                 let p = &inputs[i];
                 let ext = pdf::ext_of(p);
-                let tmp = tmp_root.join(format!("opt-{i}.{ext}"));
-                if let Err(e) = ffmpeg::ensure_output_dir(&tmp) {
-                    if let Ok(_g) = out.lock() {
-                        eprintln!("{}: {e}", p.display());
+                let staged = match ffmpeg::stage_output(p) {
+                    Ok(dir) => dir,
+                    Err(e) => {
+                        if let Ok(_g) = out.lock() {
+                            eprintln!("{}: {e}", p.display());
+                        }
+                        failed_n.fetch_add(1, Ordering::Relaxed);
+                        continue;
                     }
-                    failed_n.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                let _ = std::fs::remove_file(&tmp);
+                };
+                let tmp = staged.path().join(format!("output.{ext}"));
                 // A one-worker run has nothing to interleave with, so it
                 // keeps the old "path first, result under it" output and
                 // shows the file being worked on. Parallel runs print the
@@ -977,6 +981,7 @@ fn cli_optimize(
 fn cli_benchmark(
     input: &Path,
     out_dir: &Path,
+    mode: bench::BenchMode,
     cq: u32,
     scale: ScalePolicy,
     keep_subs: bool,
@@ -1016,9 +1021,17 @@ fn cli_benchmark(
                 .unwrap_or(-1.0)
         );
         let cancel = Arc::new(AtomicBool::new(false));
-        let rows = bench::run_on_file(&m, out_dir, cq, scale, keep_subs, dry_run, &cancel, &|s| {
-            println!("  {}", s)
-        });
+        let rows = bench::run_on_file(
+            &m,
+            out_dir,
+            cq,
+            scale,
+            keep_subs,
+            mode,
+            dry_run,
+            &cancel,
+            &|s| println!("  {}", s),
+        );
         for r in &rows {
             println!(
                 "  {:12} {:10}/{:5} out={:>10} {:5.0}% {:6.0}s {:6.0}fps {:5.2}x gpu={}/{}% {}",

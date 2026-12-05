@@ -39,6 +39,9 @@ pub struct EncodeResult {
     pub hw_decode: bool,
     pub scaled_to: Option<(u32, u32)>,
     pub audio_mode: String,
+    /// Audio ordinals proven to have used stream copy. Extra output flags
+    /// can override the plan, so their presence leaves this list empty.
+    pub copied_audio: Vec<usize>,
     pub output_bytes: u64,
     pub elapsed_s: f64,
     pub avg_fps: f64,
@@ -244,6 +247,8 @@ pub fn build_args(
 ) -> Vec<String> {
     let mut a: Vec<String> = vec![
         "-y".into(),
+        "-abort_on".into(),
+        "empty_output".into(),
         "-hide_banner".into(),
         "-nostats".into(),
         "-progress".into(),
@@ -758,12 +763,46 @@ pub fn work_root() -> Result<PathBuf, String> {
     ))
 }
 
+/// Own all artifacts of one output attempt (including alternate extensions).
+/// Placement is beside the source, so staging there usually allows a rename.
+pub fn stage_output(source: &Path) -> Result<tempfile::TempDir, String> {
+    let parent = source
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(STAGING_PREFIX);
+    builder
+        .tempdir_in(parent)
+        .or_else(|_| {
+            let root = work_root().map_err(std::io::Error::other)?;
+            builder.tempdir_in(root)
+        })
+        .map_err(|e| format!("cannot stage output for {}: {e}", source.display()))
+}
+
+const STAGING_PREFIX: &str = ".shrinkr-stage-";
+
+/// Keep in-flight outputs out of recursive library scans.
+pub fn scan_entry(entry: &walkdir::DirEntry) -> bool {
+    entry.depth() == 0
+        || !entry.file_type().is_dir()
+        || !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(STAGING_PREFIX)
+}
+
 /// Startup sweep for stale staging files. Encode and convert runs stage
-/// full-size outputs under these roots; a crash, killed process or power
-/// loss leaves them behind, and Windows never cleans them up on its own.
-/// Top-level files older than a day go — a live run only ever writes
-/// minutes-old files, and subdirectories (bench/target artifacts) stay.
+/// fallback outputs under these roots. Remove artifacts older than a day
+/// and leave benchmark/solver workspaces for their own cleanup.
 pub fn sweep_stale_work_roots() {
+    let stale = |meta: &std::fs::Metadata| {
+        meta.modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age.as_secs() > 24 * 60 * 60)
+    };
     let mut roots = vec![std::env::temp_dir().join("shrinkr-convert")];
     roots.extend(work_candidates());
     for root in roots {
@@ -774,13 +813,7 @@ pub fn sweep_stale_work_roots() {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            let stale = meta
-                .modified()
-                .ok()
-                .and_then(|m| m.elapsed().ok())
-                .map(|age| age.as_secs() > 24 * 60 * 60)
-                .unwrap_or(false);
-            if !stale {
+            if !stale(&meta) {
                 continue;
             }
             if meta.is_file() {
@@ -788,9 +821,11 @@ pub fn sweep_stale_work_roots() {
             } else {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if name.starts_with("auto-quality-") || name.starts_with("grain-") {
-                    // A crashed quality/grain probe leaves its sample folder
-                    // behind; staging-only, safe to delete after a day.
+                let old_staging = name.starts_with(STAGING_PREFIX)
+                    && walkdir::WalkDir::new(entry.path())
+                        .into_iter()
+                        .all(|e| e.and_then(|e| e.metadata()).is_ok_and(|m| stale(&m)));
+                if old_staging || name.starts_with("auto-quality-") || name.starts_with("grain-") {
                     let _ = std::fs::remove_dir_all(entry.path());
                 }
             }
@@ -864,7 +899,16 @@ pub fn run_with_fallback(
             level.encoder_name()
         ));
         match run_once(
-            media, &args, level, preset, cq, scale, &plan, progress, cancel,
+            media,
+            &args,
+            level,
+            preset,
+            cq,
+            scale,
+            &plan,
+            extra_args.is_empty(),
+            progress,
+            cancel,
         ) {
             Ok(r) => return Ok(r),
             Err(e) => {
@@ -893,7 +937,16 @@ pub fn run_with_fallback(
                         grain_strength,
                     );
                     match run_once(
-                        media, &args, level, preset, cq, scale, &plan, progress, cancel,
+                        media,
+                        &args,
+                        level,
+                        preset,
+                        cq,
+                        scale,
+                        &plan,
+                        extra_args.is_empty(),
+                        progress,
+                        cancel,
                     ) {
                         Ok(r) => return Ok(r),
                         Err(e2) => {
@@ -936,7 +989,16 @@ pub fn run_with_fallback(
                         grain_strength,
                     );
                     match run_once(
-                        media, &args, level, preset, cq, scale, &plan, progress, cancel,
+                        media,
+                        &args,
+                        level,
+                        preset,
+                        cq,
+                        scale,
+                        &plan,
+                        extra_args.is_empty(),
+                        progress,
+                        cancel,
                     ) {
                         Ok(r) => return Ok(r),
                         Err(e2) => {
@@ -1254,16 +1316,19 @@ fn run_once(
     cq: u32,
     scale: ScalePolicy,
     plan: &StreamPlan,
+    trust_audio_plan: bool,
     progress: &dyn Fn(Progress),
     cancel: &Arc<AtomicBool>,
 ) -> Result<EncodeResult, String> {
     let t0 = Instant::now();
     let total_us = (media.duration_s.max(1.0) * 1_000_000.0) as i64;
 
-    // GPU utilisation sampler (best-effort; zeros when no nvidia-smi).
-    let sampling = Arc::new(AtomicBool::new(true));
-    let sampling2 = sampling.clone();
-    let gpu_handle = std::thread::spawn(move || crate::hw::sample_gpu_util(sampling2));
+    // nvidia-smi only measures the NVIDIA device used by NVENC levels.
+    let sampler = level.uses_nvenc().then(|| {
+        let (stop, running) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || crate::hw::sample_gpu_util(running));
+        (stop, worker)
+    });
 
     let outcome = crate::process::run_with_progress(
         crate::process::cmd("ffmpeg").args(args),
@@ -1283,8 +1348,11 @@ fn run_once(
         },
     );
     // Always stop/join the sampler, even if spawning or cancellation failed.
-    sampling.store(false, Ordering::Relaxed);
-    let (gpu_avg, gpu_max, _) = gpu_handle.join().unwrap_or((0, 0, 0));
+    let elapsed = t0.elapsed().as_secs_f64().max(0.01);
+    let (gpu_avg, gpu_max) = sampler.map_or((0, 0), |(stop, worker)| {
+        drop(stop);
+        worker.join().unwrap_or_default()
+    });
     let outcome = outcome?;
     let bench_tail = outcome.stderr_tail;
     if !outcome.status.success() {
@@ -1295,14 +1363,12 @@ fn run_once(
         ));
     }
 
-    let elapsed = t0.elapsed().as_secs_f64().max(0.01);
     let new_len = std::fs::metadata(plan_out_path(args))
         .map(|m| m.len())
         .unwrap_or(0);
-    // Guard against failed encodes that exit 0 but leave a stub file.
-    // 32 KiB floor: synthetic tiny clips can legitimately encode small,
-    // and the codec verify below is the real validity check.
-    if new_len < 32 * 1024 {
+    // FFmpeg rejects a mux with no packets. A valid sample can contain
+    // only a few KiB, so use the stream probe rather than a size floor.
+    if new_len == 0 {
         return Err(format!(
             "output too small ({} bytes) â€” likely failed encode",
             new_len
@@ -1312,6 +1378,9 @@ fn run_once(
     // stream-copy must come out byte-identical in codec to the source.
     let vf = crate::media::probe_file(&plan_out_path(args))
         .map_err(|e| format!("verify probe: {e:#}"))?;
+    if media.duration_s > 0.0 && vf.duration_s <= 0.0 {
+        return Err("output duration could not be verified".into());
+    }
     if !output_codec_ok(level, &media.vcodec, &vf.vcodec) {
         return Err(format!(
             "unexpected output codec {} (source {})",
@@ -1403,6 +1472,17 @@ fn run_once(
         hw_decode: hw_decode_actual,
         scaled_to: effective_scale_target(media, scale),
         audio_mode: crate::pipeline::audio_mode_label(media, plan),
+        copied_audio: if !trust_audio_plan {
+            Vec::new()
+        } else {
+            crate::pipeline::planned_audio(media, plan, 0.0)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, (codec, _))| {
+                    (codec == crate::pipeline::AudioCodec::Copy).then_some(i)
+                })
+                .collect()
+        },
         output_bytes: new_len,
         elapsed_s: elapsed,
         avg_fps,
@@ -1477,45 +1557,39 @@ fn source_last_pts(path: &Path, header_dur: f64) -> Option<f64> {
 /// Move a file robustly: fast `rename` when source and destination share
 /// a volume, copy+delete fallback when they don't (e.g. system TEMP on C:
 /// vs media library on D: or a NAS â€” plain `rename` fails there).
-fn move_file_robust(src: &Path, dst: &Path) -> Result<(), String> {
-    match std::fs::rename(src, dst) {
-        Ok(()) => Ok(()),
-        Err(rename_err) => {
-            // Cross-volume move (or rename quirks): copy the bytes, flush,
-            // then remove the source. Only remove the source after a
-            // verified copy so a full disk can't eat the only good output.
-            let copied = std::fs::copy(src, dst).map_err(|e| {
-                format!(
-                    "move {} â†’ {} failed (rename: {rename_err}; copy: {e})",
-                    src.display(),
-                    dst.display()
-                )
-            })?;
-            let dst_len = std::fs::metadata(dst).map(|m| m.len()).unwrap_or(0);
-            if dst_len != copied {
-                let _ = std::fs::remove_file(dst);
-                return Err(format!(
-                    "move {} â†’ {} failed: copied {copied} bytes but dest has {dst_len}",
-                    src.display(),
-                    dst.display()
-                ));
-            }
-            std::fs::remove_file(src).map_err(|e| {
-                format!(
-                    "move {} â†’ {}: copied ok but cleanup of tmp failed: {e}",
-                    src.display(),
-                    dst.display()
-                )
-            })?;
-            Ok(())
-        }
+pub(crate) fn move_file_robust(src: &Path, dst: &Path) -> Result<(), String> {
+    let Err(rename_error) = std::fs::rename(src, dst) else {
+        return Ok(());
+    };
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let copy_error = |e| {
+        format!(
+            "move {} → {} failed (rename: {rename_error}; copy: {e})",
+            src.display(),
+            dst.display()
+        )
+    };
+    // Copy to a temporary file beside the destination so even a failed
+    // cross-volume copy never exposes a partial file under the final name.
+    let copy = tempfile::NamedTempFile::new_in(parent).map_err(copy_error)?;
+    let expected = std::fs::metadata(src).map_err(copy_error)?.len();
+    let copied = std::fs::copy(src, copy.path()).map_err(copy_error)?;
+    if copied != expected {
+        return Err(format!(
+            "move {} → {} copied {copied} of {expected} bytes",
+            src.display(),
+            dst.display()
+        ));
     }
+    copy.persist_noclobber(dst)
+        .map_err(|e| copy_error(e.error))?;
+    let _ = std::fs::remove_file(src);
+    Ok(())
 }
 
-/// Pick a destination that doesn't clobber an unrelated existing file:
-/// `<stem>.<ext>`, then `<stem>.shrunk.<ext>`, `<stem>.shrunk-1.<ext>`, â€¦
-/// The extension comes from `base` itself, so images and videos share
-/// the same collision ladder.
 fn unique_dest(base: &Path) -> PathBuf {
     if !base.exists() {
         return base.to_path_buf();
@@ -1786,6 +1860,30 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "stray probes: {leftovers:?}");
         fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn stage_output_is_private_and_cleans_up_failed_attempts() {
+        let parent = tempfile::tempdir().unwrap();
+        let source = parent.path().join("source.mkv");
+        std::fs::write(&source, b"source").unwrap();
+        let staged = stage_output(&source).unwrap();
+        let root = staged.path().to_owned();
+        assert_eq!(root.parent(), Some(parent.path()));
+        assert_ne!(root, stage_output(&source).unwrap().path());
+        std::fs::write(root.join("output.mkv"), b"partial output").unwrap();
+        assert_eq!(
+            walkdir::WalkDir::new(parent.path())
+                .into_iter()
+                .filter_entry(scan_entry)
+                .flatten()
+                .filter(|entry| entry.file_type().is_file())
+                .count(),
+            1
+        );
+        drop(staged);
+        assert!(!root.exists());
+        assert_eq!(std::fs::read(&source).unwrap(), b"source");
     }
 
     #[test]

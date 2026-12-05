@@ -12,7 +12,7 @@
 //!
 //! Usable two ways:
 //!
-//! * CLI: `shrinkr-cli --benchmark <file|dir> [--bench-out DIR] [--cq 28] [--dry-run]`
+//! * CLI: `shrinkr-cli --benchmark <file|dir> [--bench-full] [--bench-out DIR] [--cq 28] [--dry-run]`
 //! * GUI: "Benchmark" section on the main window (runs the first eligible
 //!   file, shows the table, offers CSV save).
 
@@ -22,7 +22,6 @@ use crate::pipeline::{EstParams, Level, NvencPreset, ScalePolicy, VideoBackend};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Instant;
 
 #[derive(Clone, Debug)]
 pub struct BenchItem {
@@ -93,6 +92,7 @@ pub struct BenchRow {
     pub ratio: f64,
     pub gpu_avg: u32,
     pub gpu_max: u32,
+    pub sampled: bool,
     pub status: String,
 }
 
@@ -141,6 +141,7 @@ impl BenchRow {
             ratio: 0.0,
             gpu_avg: 0,
             gpu_max: 0,
+            sampled: false,
             status,
         }
     }
@@ -154,6 +155,14 @@ fn csv_esc(s: &str) -> String {
     }
 }
 
+/// How much of each source to encode per benchmark row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BenchMode {
+    #[default]
+    Sampled,
+    Full,
+}
+
 /// Run the capability-gated matrix on one source file. Outputs go to
 /// `out_dir`. `dry_run` prints commands without executing. Successful
 /// rows feed the estimate calibration afterwards.
@@ -164,19 +173,71 @@ pub fn run_on_file(
     cq: u32,
     scale: ScalePolicy,
     keep_subs: bool,
+    mode: BenchMode,
     dry_run: bool,
     cancel: &Arc<AtomicBool>,
     on_step: &dyn Fn(&str),
 ) -> Vec<BenchRow> {
-    let _ = std::fs::create_dir_all(out_dir);
-    let be = FfmpegBackend;
+    const SAMPLE_SECONDS: f64 = 10.0;
     let caps = crate::hw::caps();
+    let matrix = matrix(cq, caps);
+    let fail = |reason: &str| {
+        on_step(reason);
+        matrix
+            .iter()
+            .map(|item| BenchRow::fail(&item.tag, m, reason.into()))
+            .collect()
+    };
+    let scratch = if dry_run {
+        None
+    } else {
+        match std::fs::create_dir_all(out_dir).and_then(|_| {
+            tempfile::Builder::new()
+                .prefix("bench-")
+                .tempdir_in(out_dir)
+        }) {
+            Ok(dir) => Some(dir),
+            Err(e) => return fail(&format!("cannot create benchmark work folder: {e}")),
+        }
+    };
+    let sampled = mode == BenchMode::Sampled && m.duration_s > SAMPLE_SECONDS;
+    let windows = crate::target::sample_plan(m.duration_s, 3, SAMPLE_SECONDS);
+    let mut samples = Vec::new();
+    if mode == BenchMode::Sampled && windows.is_empty() {
+        return fail("source duration is unknown; select a full-file benchmark");
+    }
+    if sampled {
+        on_step(&format!(
+            "benchmark samples: {} × {SAMPLE_SECONDS:.0}s per encoder",
+            windows.len()
+        ));
+        if let Some(dir) = &scratch {
+            match crate::target::cut_samples(
+                m,
+                &windows,
+                dir.path(),
+                false,
+                keep_subs,
+                cancel,
+                on_step,
+            ) {
+                Ok(cuts) => samples = cuts,
+                Err(_) if cancel.load(std::sync::atomic::Ordering::Relaxed) => return Vec::new(),
+                Err(e) => return fail(&format!("benchmark samples: {e}")),
+            }
+        }
+    }
+    let inputs = if sampled && !dry_run {
+        &samples
+    } else {
+        std::slice::from_ref(m)
+    };
+    let sample_bytes = inputs.iter().map(|input| input.bytes).sum::<u64>();
+    let sample_seconds = inputs.iter().map(|input| input.duration_s).sum::<f64>();
+    let be = FfmpegBackend;
     let mut rows = vec![];
-    // (settings, measured output/input ratio) per successful row — the
-    // calibration input.
     let mut measured: Vec<(EstParams, f64)> = vec![];
-    let stem = m.path.file_stem().and_then(|s| s.to_str()).unwrap_or("src");
-    for item in matrix(cq, caps) {
+    for item in matrix {
         // A cancel stops the matrix between rows; rows already measured
         // stay in the table (and still calibrate). The in-flight encode
         // is killed by run_with_progress, which shares the flag.
@@ -184,12 +245,10 @@ pub fn run_on_file(
             on_step("benchmark: cancelled");
             break;
         }
-        let safe_tag: String = item
-            .tag
-            .chars()
-            .map(|c| if c.is_alphanumeric() { c } else { '_' })
-            .collect();
-        let out = out_dir.join(format!("{stem}-{safe_tag}.mkv"));
+        let out = scratch
+            .as_ref()
+            .map_or(out_dir, |dir| dir.path())
+            .join("output.mkv");
         let est_params = || EstParams {
             preserve_quality: false,
             backend: item.backend,
@@ -234,54 +293,100 @@ pub fn run_on_file(
             continue;
         }
         on_step(&format!("benchmark {} …", item.tag));
-        let t0 = Instant::now();
-        let r = be.encode(
-            m,
-            &out,
-            item.backend,
-            item.preset,
-            item.cq,
-            scale,
-            keep_subs,
-            &[],
-            Some(crate::pipeline::DEFAULT_OPUS_BPS),
-            false,
-            // Bench rows keep film-grain off: the matrix compares encoders,
-            // and FGS would make the SVT row measure a different tool.
-            0,
-            &|_| {},
-            &cancel,
-        );
-        let _wall = t0.elapsed().as_secs_f64();
-        match r {
-            Ok(er) => {
-                measured.push((est_params(), er.ratio));
+        let results: Result<Vec<_>, _> = inputs
+            .iter()
+            .map(|input| {
+                let result = be.encode(
+                    input,
+                    &out,
+                    item.backend,
+                    item.preset,
+                    item.cq,
+                    scale,
+                    keep_subs,
+                    &[],
+                    Some(crate::pipeline::DEFAULT_OPUS_BPS),
+                    false,
+                    // Compare encoders with SVT film grain disabled.
+                    0,
+                    &|_| {},
+                    cancel,
+                );
+                let _ = std::fs::remove_file(&out);
+                result
+            })
+            .collect();
+        match results {
+            Ok(results) => {
+                let first = &results[0];
+                if results.iter().any(|r| r.encoder != first.encoder) {
+                    on_step(&format!(
+                        "benchmark {} used different encoders across samples",
+                        item.tag
+                    ));
+                    rows.push(BenchRow::fail(
+                        &item.tag,
+                        m,
+                        "FAIL: samples used different encoders".into(),
+                    ));
+                    continue;
+                }
+                let bytes: u64 = results.iter().map(|r| r.output_bytes).sum();
+                let seconds: f64 = results.iter().map(|r| r.elapsed_s).sum();
+                let ratio = bytes as f64 / sample_bytes.max(1) as f64;
+                let estimated_bytes = if sampled {
+                    (m.bytes as f64 * ratio).round() as i64
+                } else {
+                    bytes as i64
+                };
+                let elapsed_s = if sampled {
+                    seconds * m.duration_s / sample_seconds
+                } else {
+                    seconds
+                };
+                let gpu_avg = results
+                    .iter()
+                    .map(|r| f64::from(r.gpu_avg) * r.elapsed_s)
+                    .sum::<f64>()
+                    / seconds;
+                let measurement = if sampled {
+                    "estimated from samples"
+                } else {
+                    "full file"
+                };
+                measured.push((est_params(), ratio));
                 rows.push(BenchRow {
-                    tag: item.tag.clone(),
+                    tag: item.tag,
                     source: m.path.display().to_string(),
                     src_bytes: m.bytes,
                     src_dur: m.duration_s,
                     src_res: m.res_label(),
                     src_vcodec: m.vcodec.clone(),
-                    encoder: er.encoder,
-                    preset: er.preset,
-                    quality: er.quality,
-                    out_bytes: er.output_bytes as i64,
-                    elapsed_s: er.elapsed_s,
-                    avg_fps: er.avg_fps,
-                    realtime: er.realtime,
-                    ratio: er.ratio,
-                    gpu_avg: er.gpu_avg,
-                    gpu_max: er.gpu_max,
+                    encoder: first.encoder.clone(),
+                    preset: first.preset.clone(),
+                    quality: first.quality.clone(),
+                    out_bytes: estimated_bytes,
+                    elapsed_s,
+                    avg_fps: inputs.iter().map(MediaFile::total_frames).sum::<f64>() / seconds,
+                    realtime: sample_seconds.max(0.01) / seconds,
+                    ratio,
+                    gpu_avg: gpu_avg.round() as u32,
+                    gpu_max: results.iter().map(|r| r.gpu_max).max().unwrap_or_default(),
+                    sampled,
                     status: format!(
-                        "ok {} hwdec={} audio={}",
-                        er.level, er.hw_decode, er.audio_mode
+                        "ok ({measurement}) {} hwdec={} audio={}",
+                        first.level,
+                        results.iter().all(|r| r.hw_decode),
+                        first.audio_mode
                     ),
                 });
             }
-            Err(e) => rows.push(BenchRow::fail(&item.tag, m, format!("FAIL: {e}"))),
+            Err(_) if cancel.load(std::sync::atomic::Ordering::Relaxed) => break,
+            Err(e) => {
+                on_step(&format!("benchmark {} failed: {e}", item.tag));
+                rows.push(BenchRow::fail(&item.tag, m, format!("FAIL: {e}")));
+            }
         }
-        let _ = std::fs::remove_file(&out);
     }
     if !dry_run && !measured.is_empty() {
         let name = m
@@ -332,9 +437,10 @@ pub fn recommend(rows: &[BenchRow]) -> Option<String> {
     cands.sort_by(|a, b| a.out_bytes.cmp(&b.out_bytes));
     cands.first().map(|r| {
         format!(
-            "{} ({} → {}, {:.1}% of source, {:.0} fps, {:.2}x realtime)",
+            "{} ({} → {}{}, {:.1}% of source, {:.0} fps, {:.2}x realtime)",
             r.tag,
             human_bytes(r.src_bytes),
+            if r.sampled { "~" } else { "" },
             human_bytes(r.out_bytes as u64),
             r.ratio * 100.0,
             r.avg_fps,
@@ -359,6 +465,7 @@ pub fn collect_inputs(arg: &Path) -> Vec<PathBuf> {
     let mut hits = vec![];
     for e in walkdir::WalkDir::new(arg)
         .into_iter()
+        .filter_entry(crate::ffmpeg::scan_entry)
         .filter_map(|e| e.ok())
     {
         if !e.file_type().is_file() {

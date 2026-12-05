@@ -897,6 +897,7 @@ pub fn build_copy_args(
 ) -> Vec<String> {
     let mut a: Vec<String> = vec![
         "-y".into(),
+        "-xerror".into(),
         "-hide_banner".into(),
         "-nostats".into(),
         "-progress".into(),
@@ -1122,7 +1123,7 @@ pub fn run_convert(
             let args = build_copy_args(&m.path, kind, target_ext, out_path);
             match run_once(&args, m.duration_s, progress, cancel) {
                 Ok((bytes, elapsed)) => {
-                    verify_output(out_path, kind, target_ext, Some(m), cancel)?;
+                    verify_output(out_path, kind, target_ext, Some(m), true, cancel)?;
                     return Ok(ConvertResult {
                         output_bytes: bytes,
                         elapsed_s: elapsed,
@@ -1142,7 +1143,7 @@ pub fn run_convert(
         }
         let args = build_reencode_args(m, kind, target_ext, out_path);
         let (bytes, elapsed) = run_once(&args, m.duration_s, progress, cancel)?;
-        verify_output(out_path, kind, target_ext, Some(m), cancel)?;
+        verify_output(out_path, kind, target_ext, Some(m), false, cancel)?;
         Ok(ConvertResult {
             output_bytes: bytes,
             elapsed_s: elapsed,
@@ -1267,7 +1268,14 @@ pub fn run_document_convert(
         })
         .map_err(|e| format!("collect libreoffice output: {e}"))?;
     let _ = std::fs::remove_dir_all(&work);
-    verify_output(out_path, MediaKind::Document, target_ext, None, cancel)?;
+    verify_output(
+        out_path,
+        MediaKind::Document,
+        target_ext,
+        None,
+        false,
+        cancel,
+    )?;
     let bytes = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
     progress(1.0);
     Ok(ConvertResult {
@@ -1324,12 +1332,13 @@ fn run_once(
     Ok((bytes, t0.elapsed().as_secs_f64().max(0.01)))
 }
 
-/// Verify the complete selected content before the caller may replace a source.
+/// Verify that the output retains the selected content before placement.
 fn verify_output(
     out_path: &Path,
     kind: MediaKind,
     target_ext: &str,
     source: Option<&MediaFile>,
+    copied: bool,
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     if cancel.load(Ordering::Relaxed) {
@@ -1354,9 +1363,9 @@ fn verify_output(
         selected_source.duration_s = primary_audio_duration(&source.path, cancel)?;
     }
     verify_media(&selected_source, &output, kind, target_ext)?;
-    if kind != MediaKind::Subtitle {
-        // A readable header is insufficient: decode every output video/audio
-        // stream, with errors fatal, to catch damaged content behind good metadata.
+    if !copied && kind != MediaKind::Subtitle {
+        // A re-encode creates a new bitstream, so decode all its video and
+        // audio. A remux already ran the packet-copy pass with fatal errors.
         let result = crate::process::run_with_progress(
             crate::process::cmd("ffmpeg")
                 .args(["-v", "error", "-xerror", "-i"])
@@ -1541,17 +1550,7 @@ pub fn place_converted_output(
             }
         }
     }
-    // Move into place (copy+delete fallback lives in shrink's mover —
-    // reuse the same robust path via rename-then-copy here).
-    let moved = std::fs::rename(tmp_out, &dest).is_ok() || {
-        match std::fs::copy(tmp_out, &dest) {
-            Ok(_) => std::fs::remove_file(tmp_out).is_ok(),
-            Err(_) => false,
-        }
-    };
-    if !moved {
-        return Err(format!("move {} into place failed", dest.display()));
-    }
+    crate::ffmpeg::move_file_robust(tmp_out, &dest)?;
     let saved = if replace {
         if orig != dest {
             match std::fs::remove_file(orig) {
@@ -1581,6 +1580,7 @@ pub fn collect_inputs(arg: &Path) -> Vec<PathBuf> {
     let mut hits = vec![];
     for e in walkdir::WalkDir::new(arg)
         .into_iter()
+        .filter_entry(crate::ffmpeg::scan_entry)
         .filter_map(|e| e.ok())
     {
         if !e.file_type().is_file() {

@@ -127,6 +127,7 @@ pub fn collect_optimize_inputs(arg: &Path) -> Vec<std::path::PathBuf> {
     let mut hits = Vec::new();
     for e in walkdir::WalkDir::new(arg)
         .into_iter()
+        .filter_entry(crate::ffmpeg::scan_entry)
         .filter_map(|e| e.ok())
     {
         if !e.file_type().is_file() {

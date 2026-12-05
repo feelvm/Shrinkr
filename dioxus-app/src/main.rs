@@ -3132,6 +3132,7 @@ fn solve_clicked(mut state: Signal<AppState>, tx: UnboundedSender<JobMsg>) {
 #[component]
 fn BenchCard() -> Element {
     let mut state = use_context::<Signal<AppState>>();
+    let mut full_file = use_signal(|| false);
     let parent = crate::dialog::DialogParent::capture(&dioxus::desktop::use_window());
     let s = state.read();
     let running = s.bench_running;
@@ -3141,12 +3142,13 @@ fn BenchCard() -> Element {
         .iter()
         .map(|r| {
             let out = r.out_bytes > 0;
+            let approx = if r.sampled { "~" } else { "" };
             [
                 r.tag.clone(),
                 r.encoder.clone(),
                 r.preset.clone(),
                 if out {
-                    human_bytes(r.out_bytes as u64)
+                    format!("{approx}{}", human_bytes(r.out_bytes as u64))
                 } else {
                     "-".into()
                 },
@@ -3156,7 +3158,7 @@ fn BenchCard() -> Element {
                     "-".into()
                 },
                 if out {
-                    format!("{:.0}s", r.elapsed_s)
+                    format!("{approx}{:.0}s", r.elapsed_s)
                 } else {
                     "-".into()
                 },
@@ -3188,6 +3190,13 @@ fn BenchCard() -> Element {
             CardContent {
                 div { class: "flex flex-col gap-3",
                     if !running {
+                        label { class: "flex items-center gap-2 text-sm",
+                            Checkbox {
+                                checked: full_file(),
+                                on_checked_change: move |v| full_file.set(v),
+                            }
+                            "Benchmark the full file"
+                        }
                         Button {
                             variant: ButtonVariant::Outline,
                             onclick: move |_| {
@@ -3241,7 +3250,12 @@ fn BenchCard() -> Element {
                                         cq
                                     ));
                                 }
-                                crate::jobs::start_bench(tx, m, cq, scale, keep_subs, cancel);
+                                let mode = if full_file() {
+                                    shrinkr_core::bench::BenchMode::Full
+                                } else {
+                                    shrinkr_core::bench::BenchMode::Sampled
+                                };
+                                crate::jobs::start_bench(tx, m, cq, scale, keep_subs, mode, cancel);
                             },
                             "Run on first eligible file"
                         }

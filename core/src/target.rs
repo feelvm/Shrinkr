@@ -11,8 +11,8 @@
 use crate::ffmpeg::{EncodeBackend, FfmpegBackend};
 use crate::media::{human_bytes, MediaFile};
 use crate::pipeline::{ScalePolicy, VideoBackend};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// A parsed size target.
@@ -150,7 +150,12 @@ pub fn solve_crf(measurements: &[(u32, f64)], target: f64, lo: u32, hi: u32) -> 
 /// fewer, non-overlapping-or-not windows — representativeness degrades
 /// gracefully instead of failing.
 pub fn sample_plan(duration_s: f64, max_n: usize, len_s: f64) -> Vec<(f64, f64)> {
-    if !(duration_s > 0.0) || !(len_s > 0.0) || max_n == 0 {
+    if !duration_s.is_finite()
+        || duration_s <= 0.0
+        || !len_s.is_finite()
+        || len_s <= 0.0
+        || max_n == 0
+    {
         return vec![];
     }
     let n = ((duration_s / len_s).floor() as usize).max(1).min(max_n);
@@ -163,42 +168,68 @@ pub fn sample_plan(duration_s: f64, max_n: usize, len_s: f64) -> Vec<(f64, f64)>
         .collect()
 }
 
-/// Stream-copy one sample window (primary video + primary audio, no
-/// re-encode — seconds even on huge files).
-pub fn extract_sample(src: &Path, start_s: f64, len_s: f64, out: &Path) -> Result<(), String> {
-    let st = crate::process::cmd("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-ss",
-            &format!("{start_s:.1}"),
-            "-i",
-            &src.to_string_lossy(),
-            "-t",
-            &format!("{len_s:.1}"),
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a:0?",
-            "-c",
-            "copy",
-            &out.to_string_lossy(),
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|e| format!("sample ffmpeg spawn: {e}"))?;
-    if !st.success() {
-        return Err(format!("sample cut failed ({st})"));
+/// Cut and probe each window once so all candidate encodes can reuse it.
+pub(crate) fn cut_samples(
+    media: &MediaFile,
+    windows: &[(f64, f64)],
+    dir: &Path,
+    all_audio: bool,
+    keep_subs: bool,
+    cancel: &Arc<AtomicBool>,
+    on_step: &dyn Fn(&str),
+) -> Result<Vec<MediaFile>, String> {
+    let mut samples = Vec::with_capacity(windows.len());
+    for (i, &(start, len)) in windows.iter().enumerate() {
+        let path = dir.join(format!("sample-{i}.mkv"));
+        on_step(&format!(
+            "cutting sample {}/{} ({len:.1}s @ {start:.1}s)…",
+            i + 1,
+            windows.len(),
+        ));
+        let cut = |subtitles| {
+            let mut cmd = crate::process::cmd("ffmpeg");
+            cmd.args([
+                "-v",
+                "error",
+                "-xerror",
+                "-y",
+                "-ss",
+                &format!("{start:.3}"),
+                "-i",
+            ])
+            .arg(&media.path)
+            .args(["-t", &format!("{len:.3}"), "-map", "0:v:0", "-map"])
+            .arg(if all_audio { "0:a?" } else { "0:a:0?" });
+            if subtitles {
+                cmd.args(["-map", "0:s?"]);
+            }
+            crate::process::run_with_progress(
+                cmd.args(["-c", "copy"]).arg(&path),
+                cancel,
+                true,
+                |_| {},
+            )
+        };
+        let include_subs = keep_subs && media.sub_count > 0;
+        let mut result = cut(include_subs)?;
+        if !result.status.success() && include_subs {
+            // Some source subtitle codecs (such as mov_text) don't fit the
+            // scratch Matroska container. Keep the video/audio measurement.
+            result = cut(false)?;
+        }
+        if !result.status.success() {
+            return Err(format!("sample cut failed: {}", result.stderr_tail));
+        }
+        let sample = crate::media::probe_file(&path).map_err(|e| format!("sample probe: {e:#}"))?;
+        if sample.bytes == 0 || sample.duration_s <= 0.0 || sample.video_stream_count == 0 {
+            return Err("sample came out empty or has no usable video".into());
+        }
+        samples.push(sample);
     }
-    Ok(())
-}
-
-fn file_bytes(p: &Path) -> u64 {
-    std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+    if samples.is_empty() {
+        return Err("cannot sample a source with unknown duration".into());
+    }
+    Ok(samples)
 }
 
 /// Outcome of a target solve.
@@ -215,7 +246,7 @@ pub struct SolveOutcome {
 
 /// Solve the CRF hitting `spec` for one file with the exact pipeline
 /// settings (backend/preset/scale/audio/subs/extras/film-grain). Encodes
-/// small samples, so NVENC solves take seconds; CPU backends take minutes.
+/// short samples, with a tighter sample budget on software encoders.
 /// `cq0` is the current slider value (one probe point); the other is
 /// `cq0+4` (or below when the slider is already maxed).
 #[allow(clippy::too_many_arguments)]
@@ -235,7 +266,7 @@ pub fn solve_crf_for_file(
     cancel: &Arc<AtomicBool>,
     on_step: &dyn Fn(&str),
 ) -> Result<SolveOutcome, String> {
-    let cancelled = |cancel: &Arc<AtomicBool>| cancel.load(std::sync::atomic::Ordering::Relaxed);
+    let cancelled = |cancel: &Arc<AtomicBool>| cancel.load(Ordering::Relaxed);
     // The in-flight probe encode is killed by `run_with_progress`, which
     // shares this flag; these checks stop between steps.
     if cancelled(cancel) {
@@ -265,143 +296,117 @@ pub fn solve_crf_for_file(
             work_dir.display()
         )
     })?;
-    let stem = m
-        .path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("target");
-    // Sample cuts live beyond the solve closure so the cleanup below
-    // can always reach them.
-    let mut sample_paths: Vec<PathBuf> = vec![];
-    let outcome = (|| -> Result<SolveOutcome, String> {
-        // 1) Cut samples.
-        let plan = sample_plan(m.duration_s.max(60.0), 3, 45.0);
-        let mut sample_src_bytes = 0u64;
-        for (k, (start, len)) in plan.iter().enumerate() {
+    let scratch = tempfile::Builder::new()
+        .prefix("target-")
+        .tempdir_in(work_dir)
+        .map_err(|e| format!("cannot create target sample folder: {e}"))?;
+    let caps = crate::hw::caps();
+    let level = crate::pipeline::select_levels_for_media(backend, caps, m)
+        .first()
+        .copied();
+    let window_length = match level {
+        Some(
+            crate::pipeline::Level::CpuX264
+            | crate::pipeline::Level::CpuX265
+            | crate::pipeline::Level::CpuAv1,
+        )
+        | None => 12.0,
+        _ => 45.0,
+    };
+    let windows = sample_plan(m.duration_s, 3, window_length);
+    let samples = cut_samples(
+        m,
+        &windows,
+        scratch.path(),
+        all_audio,
+        keep_subs,
+        cancel,
+        on_step,
+    )?;
+    let sample_src_bytes = samples.iter().map(|sample| sample.bytes).sum::<u64>();
+    // 2) Encode samples at two CRFs bracketing the slider value.
+    let c1 = (cq0 + 4).min(HI);
+    let c0 = c1.saturating_sub(4).max(LO);
+    let be = FfmpegBackend;
+    let mut measured: Vec<(u32, u64, u64)> = vec![];
+    // Probe encodes, factored so the refinement round reuses them.
+    let probe_at = |c: u32, measured: &mut Vec<(u32, u64, u64)>| -> Result<(), String> {
+        let mut out_bytes = 0u64;
+        for (k, sm) in samples.iter().enumerate() {
             if cancelled(cancel) {
                 return Err("cancelled".into());
             }
-            let p = work_dir.join(format!("{stem}-sample{k}.mkv"));
-            let _ = std::fs::remove_file(&p);
+            let tmp = scratch.path().join(format!("probe-{c}-{k}.mkv"));
             on_step(&format!(
-                "target probe: cutting sample {}/{} ({}s @ {}s)…",
+                "target probe: sample {}/{} at {} {}…",
                 k + 1,
-                plan.len(),
-                len,
-                start.round() as u64
-            ));
-            extract_sample(&m.path, *start, *len, &p)?;
-            sample_src_bytes += file_bytes(&p);
-            sample_paths.push(p);
-        }
-        if sample_src_bytes == 0 {
-            return Err("samples came out empty — source may be unreadable".into());
-        }
-        // 2) Encode samples at two CRFs bracketing the slider value.
-        let c1 = (cq0 + 4).min(HI);
-        let c0 = c1.saturating_sub(4).max(LO);
-        let be = FfmpegBackend;
-        let mut measured: Vec<(u32, u64, u64)> = vec![];
-        // Probe encodes, factored so the refinement round reuses them.
-        let probe_at = |c: u32,
-                        measured: &mut Vec<(u32, u64, u64)>,
-                        on_step: &dyn Fn(&str)|
-         -> Result<(), String> {
-            let mut out_bytes = 0u64;
-            for (k, sp) in sample_paths.iter().enumerate() {
-                if cancelled(cancel) {
-                    return Err("cancelled".into());
-                }
-                let sm =
-                    crate::media::probe_file(sp).map_err(|e| format!("sample probe: {e:#}"))?;
-                let tmp = work_dir.join(format!("{stem}-probe{c}-{k}.mkv"));
-                let _ = std::fs::remove_file(&tmp);
-                on_step(&format!(
-                    "target probe: sample {}/{} at {} {}…",
-                    k + 1,
-                    sample_paths.len(),
-                    quality_word(backend),
-                    c
-                ));
-                let er = be
-                    .encode(
-                        &sm,
-                        &tmp,
-                        backend,
-                        preset,
-                        c,
-                        scale,
-                        keep_subs,
-                        extra_args,
-                        opus_bps,
-                        all_audio,
-                        if film_grain { 8 } else { 0 },
-                        &|_| {},
-                        &cancel,
-                    )
-                    .map_err(|e| format!("probe encode at {c} failed: {e}"))?;
-                out_bytes += er.output_bytes;
-                let _ = std::fs::remove_file(&tmp);
-            }
-            measured.push((c, sample_src_bytes, out_bytes));
-            on_step(&format!(
-                "target probe: {} {} → {} ({:.0}% of sample)",
+                samples.len(),
                 quality_word(backend),
-                c,
-                human_bytes(out_bytes),
-                out_bytes as f64 / sample_src_bytes as f64 * 100.0
+                c
             ));
-            Ok(())
-        };
-        for &c in &[c0, c1] {
-            probe_at(c, &mut measured, on_step)?;
+            let er = be
+                .encode(
+                    sm,
+                    &tmp,
+                    backend,
+                    preset,
+                    c,
+                    scale,
+                    keep_subs,
+                    extra_args,
+                    opus_bps,
+                    all_audio,
+                    if film_grain { 8 } else { 0 },
+                    &|_| {},
+                    cancel,
+                )
+                .map_err(|e| format!("probe encode at {c} failed: {e}"))?;
+            out_bytes += er.output_bytes;
+            let _ = std::fs::remove_file(&tmp);
         }
-        // 3) Fit + solve, with one refinement round when the solution lies
-        // well outside the probed interval (extrapolation is where the error
-        // lives — measuring at the solution fixes most of it).
-        let ratios_of = |measured: &[(u32, u64, u64)]| {
-            measured
-                .iter()
-                .map(|&(c, src, out)| (c, out as f64 / src.max(1) as f64))
-                .collect::<Vec<(u32, f64)>>()
-        };
-        let (mut crf, mut predicted_ratio, mut reachable) =
-            solve_crf(&ratios_of(&measured), target, LO, HI);
-        let probed = |c: u32| measured.iter().any(|&(mc, _, _)| mc == c);
-        if reachable && !probed(crf) && (crf > c1 + 2 || crf + 2 < c0) {
-            if cancelled(cancel) {
-                return Err("cancelled".into());
-            }
-            on_step(&format!(
-                "target probe: refining at {} {} (outside probed range)…",
-                quality_word(backend),
-                crf
-            ));
-            probe_at(crf, &mut measured, on_step)?;
-            (crf, predicted_ratio, reachable) = solve_crf(&ratios_of(&measured), target, LO, HI);
-        }
-        Ok(SolveOutcome {
-            crf,
-            predicted_bytes: (predicted_ratio * m.bytes as f64) as u64,
-            reachable,
-            measured,
-        })
-    })();
-    // Whatever the exit — success, failure, or cancellation — no probe
-    // artifacts stay behind: the sample cuts, and any probe encode a
-    // cancel killed mid-write.
-    for p in &sample_paths {
-        let _ = std::fs::remove_file(p);
+        measured.push((c, sample_src_bytes, out_bytes));
+        on_step(&format!(
+            "target probe: {} {} → {} ({:.0}% of sample)",
+            quality_word(backend),
+            c,
+            human_bytes(out_bytes),
+            out_bytes as f64 / sample_src_bytes as f64 * 100.0
+        ));
+        Ok(())
+    };
+    for &c in &[c0, c1] {
+        probe_at(c, &mut measured)?;
     }
-    if let Ok(entries) = std::fs::read_dir(work_dir) {
-        let probe_prefix = format!("{stem}-probe");
-        for e in entries.flatten() {
-            if e.file_name().to_string_lossy().starts_with(&probe_prefix) {
-                let _ = std::fs::remove_file(e.path());
-            }
+    // 3) Fit + solve, with one refinement round when the solution lies
+    // well outside the probed interval (extrapolation is where the error
+    // lives — measuring at the solution fixes most of it).
+    let ratios_of = |measured: &[(u32, u64, u64)]| {
+        measured
+            .iter()
+            .map(|&(c, src, out)| (c, out as f64 / src.max(1) as f64))
+            .collect::<Vec<(u32, f64)>>()
+    };
+    let (mut crf, mut predicted_ratio, mut reachable) =
+        solve_crf(&ratios_of(&measured), target, LO, HI);
+    let probed = |c: u32| measured.iter().any(|&(mc, _, _)| mc == c);
+    if reachable && !probed(crf) && (crf > c1 + 2 || crf + 2 < c0) {
+        if cancelled(cancel) {
+            return Err("cancelled".into());
         }
+        on_step(&format!(
+            "target probe: refining at {} {} (outside probed range)…",
+            quality_word(backend),
+            crf
+        ));
+        probe_at(crf, &mut measured)?;
+        (crf, predicted_ratio, reachable) = solve_crf(&ratios_of(&measured), target, LO, HI);
     }
-    outcome
+    Ok(SolveOutcome {
+        crf,
+        predicted_bytes: (predicted_ratio * m.bytes as f64) as u64,
+        reachable,
+        measured,
+    })
 }
 
 fn quality_word(backend: VideoBackend) -> &'static str {

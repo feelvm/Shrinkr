@@ -69,8 +69,9 @@ separation is required, not just tidy.
   `ffmpeg`/`ffprobe` next to the running executable before falling back to
   `PATH`, and sets `CREATE_NO_WINDOW` on Windows so the GUI never flashes
   console windows.
-- **Work directories** are tried under the process temp directory first, then
-  app data, so a locked or wiped `%TEMP%` does not fail a batch.
+- **Output staging** uses a private directory beside the destination, allowing
+  placement by rename. If that directory cannot be created, Shrinkr tries
+  the process temp directory and then app data.
 
 ## The Shrink pipeline
 
@@ -260,9 +261,8 @@ Placement then depends on mode:
 zero-copy attempt, `hw_decode_viable` rejects 4:4:4 chroma and codecs with no
 matching CUVID decoder, avoiding a wasted encode that would fail immediately.
 
-The GPU label comes from `nvidia-smi` when present. During encodes and
-benchmarks, a sampler polls `nvidia-smi` every 750 ms for average/maximum GPU
-utilization; non-NVIDIA machines report zeros.
+The GPU label comes from `nvidia-smi` when present. During NVENC encodes and
+benchmark rows, a sampler polls `nvidia-smi` for average and peak GPU utilization.
 
 Backends that this machine cannot run are hidden from the GUI choices rather
 than offered and broken. The CLI accepts every backend name and falls back
@@ -340,7 +340,8 @@ mathematical losslessness:
 2. **Search.** Binary-search CQ/CRF from 18 to 40, at most five probes. Each
    probe encodes every window with the real encoder, preset, scale policy, and
    no film grain, then compares it to the lossless window at the output
-   resolution.
+   resolution. Compatible downscaled references are cached losslessly across
+   probes so each comparison can reuse the same frames.
 3. **Sample gate.** A probe passes only when SSIM average is ≥ 0.992 and the
    worst frame is ≥ 0.98. The strongest passing CQ is chosen. If no probe
    passes, Shrinkr keeps the conservative CRF 18 fallback.
@@ -349,14 +350,15 @@ mathematical losslessness:
    its duration, audio/subtitle track counts, frame rate, bit depth, HDR color
    tags, audio channels, and sample rates must match.
 5. **Retry.** If the full encode fails only the SSIM check and the searched CQ
-   is above 18, Shrinkr retries once at CRF 18. If that also fails, the output
-   is discarded and the original kept.
+   is above 18, Shrinkr retries once at the next lower sampled CQ that passed.
+   CRF 18 is the fallback when the search found a single passing CQ. If the
+   retry fails, Shrinkr keeps the original.
 
 Audio is protected separately. A requested target is used only if every track
 can retain at least 90% of its source bitrate; lossless codecs and tracks with
-unknown bitrate are copied. The final check also compares actual audio packet
-totals, so an encoder that undershoots its nominal bitrate cannot slip past
-the 10% limit.
+unknown bitrate are copied. The final check compares actual audio packet
+totals for re-encoded tracks, so an encoder that undershoots its nominal
+bitrate cannot slip past the 10% limit.
 
 Under Preserve quality, all audio tracks and subtitles are kept, synthetic
 film grain is disabled, and advanced extra FFmpeg flags are ignored.
@@ -374,8 +376,9 @@ Target mode measures the file's own size curve instead of guessing:
   Bare numbers mean MB. A ratio must be over 1x; a percentage must be
   1–100%.
 - Absolute and relative targets both reduce to an output/input byte ratio.
-- Shrinkr cuts up to three 45-second samples across the source (stream-copy,
-  no re-encode), encodes them with the exact pipeline settings at
+- Shrinkr cuts and probes up to three samples across the source. Software
+  encoders use 12-second windows and hardware encoders use 45-second windows.
+  The solver reuses those clips with the chosen pipeline settings at
   `min(cq0, 36)` and four points above (capped at 40), and fits
   `ln(ratio) = a + b * crf` by least squares.
 - It solves for the CRF that hits the target. If the solution lies more than
@@ -494,7 +497,8 @@ Verification before placement:
 - expected video/audio/subtitle stream counts must remain;
 - attachments must survive for video targets;
 - image dimensions must match (allowing a 90° orientation swap);
-- every output video/audio stream must decode without errors.
+- re-encoded video and audio must decode without errors. Remuxes make packet
+  copy errors fatal and verify the resulting streams and duration.
 
 If the target cannot retain the selected content or verification fails, the
 temporary output is discarded and the original kept. Documents use their
@@ -566,7 +570,11 @@ The benchmark matrix is capability-gated:
 | F | AV1 NVENC P5 (if the trial passed) |
 | G | SVT-AV1 preset 8 (if available) |
 
-Each row records output size, encode time, average fps, realtime factor, and
+By default, each row encodes up to three 10-second samples and estimates
+full-file size and time. Choose **Benchmark the full file** in the GUI or
+pass `--bench-full` in the CLI for full-file measurements.
+
+Each row reports output size, encode time, average fps, realtime factor, and
 average/maximum GPU utilization. Rows can be exported as CSV. The
 recommendation picks the smallest NVENC output whose speed is still at least
 80% of the fastest NVENC row.
@@ -629,7 +637,8 @@ the queue drains.
 | `--all-audio` / `--primary-audio` | Keep every audio track (default) or only the primary |
 | `--keep-subs` / `--no-subs` | Subtitle copy (default keep) |
 | `--min-saving <pct>` | Preflight skip threshold (default 10) |
-| `--benchmark <file\|dir>` | Run the encoder matrix |
+| `--benchmark <file\|dir>` | Run the encoder matrix on short samples |
+| `--bench-full` | Measure full files when benchmarking |
 | `--bench-out <dir>` | CSV + output directory (default `./bench-out`) |
 | `--extra-args "<flags>"` | Extra ffmpeg output flags, e.g. `-tune grain` |
 | `--dry-run` | Print ffmpeg commands without encoding |

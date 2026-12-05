@@ -9,8 +9,8 @@ use crate::pipeline::{
     audio_track_codec, effective_scale_target, forces_audio_reencode, AudioCodec, NvencPreset,
     ScalePolicy, VideoBackend,
 };
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub const VIDEO_CQ: u32 = 18;
@@ -112,6 +112,16 @@ impl Scores {
 /// totals additionally enforce the 10% limit on actual re-encoded audio, rather
 /// than trusting encoder targets (which can undershoot, especially with VBR).
 pub fn verify(source: &MediaFile, output: &Path, cancel: &Arc<AtomicBool>) -> Result<f64, String> {
+    verify_with_audio_copy(source, output, &[], cancel)
+}
+
+/// Verify an output whose encoder has identified the copied audio ordinals.
+pub fn verify_with_audio_copy(
+    source: &MediaFile,
+    output: &Path,
+    copied_audio: &[usize],
+    cancel: &Arc<AtomicBool>,
+) -> Result<f64, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
@@ -142,26 +152,41 @@ pub fn verify(source: &MediaFile, output: &Path, cancel: &Arc<AtomicBool>) -> Re
     {
         return Err("HDR color information changed".into());
     }
-    for (input, output) in source.audio.iter().zip(&result.audio) {
+    for (i, (input, output)) in source.audio.iter().zip(&result.audio).enumerate() {
         if input.channels != output.channels || input.sample_rate != output.sample_rate {
             return Err("audio channels or sample rate changed".into());
+        }
+        if copied_audio.contains(&i) && input.codec != output.codec {
+            return Err("copied audio codec changed".into());
         }
     }
     // The protected encoder only copies audio or converts to Opus/AAC. Compare
     // packet totals even for same-codec re-encodes so those cannot evade the cap.
-    if !source.audio.is_empty() {
-        let before = audio_packet_bytes(&source.path, cancel)?;
-        let after = audio_packet_bytes(output, cancel)?;
-        if before.len() != source.audio.len() || after.len() != source.audio.len() {
+    let reencoded: Vec<_> = (0..source.audio.len())
+        .filter(|i| !copied_audio.contains(i))
+        .collect();
+    let check_audio = |selector: &str, count: usize, tracks: &[usize]| -> Result<(), String> {
+        let before = audio_packet_bytes(&source.path, selector, cancel)?;
+        let after = audio_packet_bytes(output, selector, cancel)?;
+        if before.len() != count || after.len() != count {
             return Err("audio bitrate could not be verified".into());
         }
-        for (src, dst) in before.iter().zip(after.iter()) {
+        for &track in tracks {
             // Streams have the same duration (checked above), so packet-byte
             // ratios measure the bitrate reduction without container overhead.
-            if *src == 0 || (*dst as u128) * 10 < (*src as u128) * 9 {
+            let (src, dst) = (u128::from(before[track]), u128::from(after[track]));
+            if src == 0 || dst * 10 < src * 9 {
                 return Err("audio bitrate fell by more than 10%".into());
             }
         }
+        Ok(())
+    };
+    match reencoded.as_slice() {
+        [] => {}
+        [i] => check_audio(&format!("a:{i}"), 1, &[0])?,
+        // ffprobe accepts one audio ordinal or all audio. One demux pass
+        // per file is cheaper than traversing a long video for each track.
+        tracks => check_audio("a", source.audio.len(), tracks)?,
     }
     // The SSIM reference must be sized to what the output *decodes to*, not
     // to its coded dimensions: ffmpeg's autorotate bakes rotation into the
@@ -169,7 +194,7 @@ pub fn verify(source: &MediaFile, output: &Path, cancel: &Arc<AtomicBool>) -> Re
     // oriented. Comparing in coded space would squash the reference and
     // false-fail every rotated source.
     let (vw, vh) = result.display_dims();
-    let scores = compare_ssim(&source.path, output, vw, vh, cancel)?;
+    let scores = compare_ssim(&source.path, output, Some((vw, vh)), cancel)?;
     scores.verify()
 }
 
@@ -178,12 +203,14 @@ pub fn verify(source: &MediaFile, output: &Path, cancel: &Arc<AtomicBool>) -> Re
 fn compare_ssim(
     reference: &Path,
     output: &Path,
-    width: u32,
-    height: u32,
+    scale: Option<(u32, u32)>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<Scores, String> {
+    let resize = scale.map_or_else(String::new, |(w, h)| {
+        format!("scale={w}:{h}:flags=bicubic,")
+    });
     let filter = format!(
-        "[0:v:0]scale={width}:{height}:flags=bicubic,setsar=1,settb=AVTB,setpts=PTS-STARTPTS[ref];\
+        "[0:v:0]{resize}setsar=1,settb=AVTB,setpts=PTS-STARTPTS[ref];\
          [1:v:0]setsar=1,settb=AVTB,setpts=PTS-STARTPTS[out];\
          [out][ref]ssim=stats_file=-:shortest=1:repeatlast=0[checked]"
     );
@@ -214,6 +241,8 @@ fn compare_ssim(
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AutoQuality {
     pub cq: u32,
+    /// Next lower CQ already measured to pass the sample gate.
+    pub retry_cq: Option<u32>,
     pub sample_ssim: f64,
     pub probes: u32,
 }
@@ -234,12 +263,14 @@ fn search_cq(
     let mut lo = VIDEO_CQ;
     let mut hi = MAX_SEARCH_CQ;
     let mut best: Option<(u32, f64)> = None;
+    let mut retry_cq = None;
     let mut probes = 0;
     while lo < hi && probes < MAX_SEARCH_PROBES {
         let cq = lo + (hi - lo).div_ceil(2);
         probes += 1;
         match probe(cq)? {
             Probe::Pass(score) => {
+                retry_cq = best.map(|(cq, _)| cq);
                 best = Some((cq, score));
                 lo = cq;
             }
@@ -248,6 +279,7 @@ fn search_cq(
     }
     Ok(best.map(|(cq, sample_ssim)| AutoQuality {
         cq,
+        retry_cq,
         sample_ssim,
         probes,
     }))
@@ -281,17 +313,6 @@ fn sample_media(media: &MediaFile, path: &Path) -> MediaFile {
     sample
 }
 
-static SEARCH_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn search_dir(work_dir: &Path) -> PathBuf {
-    let seq = SEARCH_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    work_dir.join(format!("auto-quality-{}-{seq}-{nanos}", std::process::id()))
-}
-
 /// Encode short samples at several CQ/CRF values and return the strongest
 /// one whose SSIM still clears the sample gate. `None` means "keep the
 /// conservative fallback": a very short clip, an unsupported sample copy,
@@ -315,10 +336,13 @@ pub fn auto_cq(
     let (width, height) = effective_scale_target(media, scale)
         .unwrap_or_else(|| media.display_dims())
         .max((16, 16));
-    let dir = search_dir(work_dir);
-    if std::fs::create_dir_all(&dir).is_err() {
-        return None;
-    }
+    let dir = std::fs::create_dir_all(work_dir)
+        .and_then(|_| {
+            tempfile::Builder::new()
+                .prefix("auto-quality-")
+                .tempdir_in(work_dir)
+        })
+        .ok()?;
     let result = search_in(
         media,
         backend,
@@ -326,13 +350,12 @@ pub fn auto_cq(
         scale,
         grain_strength,
         caps,
-        &dir,
+        dir.path(),
         &windows,
         width,
         height,
         cancel,
     );
-    let _ = std::fs::remove_dir_all(&dir);
     match result {
         Ok(found) => found,
         Err(e) => {
@@ -370,9 +393,28 @@ fn search_in(
     for path in &references {
         samples.push(sample_media(media, path));
     }
-    let found = search_cq(|cq| {
+    let comparison_refs: Vec<_> = references
+        .iter()
+        .enumerate()
+        .map(|(i, path)| {
+            let dims = (width, height);
+            if dims == media.display_dims() {
+                return (path.clone(), None);
+            }
+            // Cache only pixel formats that FFV1 can retain exactly and that
+            // the sample encoder uses without chroma conversion.
+            if matches!(media.pix_fmt.as_str(), "yuv420p" | "yuv420p10le") {
+                let scaled = dir.join(format!("scaled-{i}.mkv"));
+                if cache_scaled_reference(path, &scaled, dims, &media.pix_fmt, cancel).is_ok() {
+                    return (scaled, None);
+                }
+            }
+            (path.clone(), Some(dims))
+        })
+        .collect();
+    search_cq(|cq| {
         let mut weakest = f64::INFINITY;
-        for (i, (sample, path)) in samples.iter().zip(&references).enumerate() {
+        for (i, (sample, (path, resize))) in samples.iter().zip(&comparison_refs).enumerate() {
             let out = dir.join(format!("cq{cq}-{i}.mkv"));
             let encoded = crate::ffmpeg::encode_sample(
                 sample,
@@ -389,7 +431,7 @@ fn search_in(
                 let _ = std::fs::remove_file(&out);
                 return Err(e);
             }
-            let score = compare_ssim(path, &out, width, height, cancel)
+            let score = compare_ssim(path, &out, *resize, cancel)
                 .and_then(|s| s.verify_with(SAMPLE_MIN_MEAN_SSIM, SAMPLE_MIN_FRAME_SSIM));
             let _ = std::fs::remove_file(&out);
             match score {
@@ -403,11 +445,40 @@ fn search_in(
         } else {
             Ok(Probe::Miss)
         }
-    })?;
-    for path in references {
-        let _ = std::fs::remove_file(path);
+    })
+}
+
+fn cache_scaled_reference(
+    source: &Path,
+    output: &Path,
+    (width, height): (u32, u32),
+    pixel_format: &str,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let filter = format!("scale={width}:{height}:flags=bicubic");
+    let result = crate::process::run_with_progress(
+        crate::process::cmd("ffmpeg")
+            .args(["-v", "error", "-xerror", "-i"])
+            .arg(source)
+            .args(["-map", "0:v:0", "-vf", &filter, "-pix_fmt", pixel_format])
+            .args([
+                "-fps_mode",
+                "passthrough",
+                "-c:v",
+                "ffv1",
+                "-threads:v",
+                "2",
+            ])
+            .arg(output),
+        cancel,
+        true,
+        |_| {},
+    )?;
+    if !result.status.success() {
+        let _ = std::fs::remove_file(output);
+        return Err(result.stderr_tail);
     }
-    Ok(found)
+    Ok(())
 }
 
 #[derive(Default)]
@@ -424,12 +495,16 @@ impl AudioBytes {
     }
 }
 
-fn audio_packet_bytes(path: &Path, cancel: &Arc<AtomicBool>) -> Result<Vec<u64>, String> {
+fn audio_packet_bytes(
+    path: &Path,
+    selector: &str,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Vec<u64>, String> {
     let args: Vec<String> = [
         "-v",
         "error",
         "-select_streams",
-        "a",
+        selector,
         "-show_packets",
         "-show_entries",
         "packet=stream_index,size",
@@ -583,6 +658,7 @@ mod tests {
         .unwrap()
         .expect("a passing candidate exists");
         assert_eq!(found.cq, 31);
+        assert_eq!(found.retry_cq, Some(30));
         assert_eq!(found.probes, MAX_SEARCH_PROBES);
         assert!(found.sample_ssim >= SAMPLE_MIN_MEAN_SSIM);
     }

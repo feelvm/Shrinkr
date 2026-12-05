@@ -1238,6 +1238,7 @@ pub fn collect_shrink_inputs(arg: &Path) -> Vec<PathBuf> {
     let mut hits = vec![];
     for e in walkdir::WalkDir::new(arg)
         .into_iter()
+        .filter_entry(crate::ffmpeg::scan_entry)
         .filter_map(|e| e.ok())
     {
         if !e.file_type().is_file() {

@@ -24,7 +24,7 @@ fn ffmpeg(args: &[&str]) {
     );
 }
 
-/// A 3-second test clip (long enough for one 45 s-window plan to clamp to
+/// A 3-second test clip (short enough for the sample plan to clamp to
 /// the whole duration; probes take seconds, not minutes).
 fn fixture(dir: &Path) -> std::path::PathBuf {
     let source = dir.join("source.mkv");
@@ -85,14 +85,7 @@ fn a_cancel_flag_raised_mid_run_stops_between_probes() {
     let m = probe_file(&source).unwrap();
     let spec = parse_target("2x").unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
-    // Raise the flag from another thread a moment after the solve starts:
-    // whichever step boundary comes first (after the sample cuts or after
-    // the first probe) must surface "cancelled" instead of completing.
-    let cancel2 = cancel.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(1500));
-        cancel2.store(true, Ordering::Relaxed);
-    });
+    // Cancel after the first actual measurement, independent of CPU speed.
     let r = solve_crf_for_file(
         &m,
         VideoBackend::CpuX264,
@@ -107,22 +100,19 @@ fn a_cancel_flag_raised_mid_run_stops_between_probes() {
         &spec,
         &dir.path().join("work"),
         &cancel,
-        &|_| {},
+        &|step| {
+            if step.contains("of sample") {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        },
     );
     let err = r.unwrap_err();
-    assert!(
-        err == "cancelled" || err.contains("probe encode at"),
-        "unexpected error: {err}"
-    );
+    assert_eq!(err, "cancelled");
     // No solver artifacts may survive a cancelled solve: neither the
     // sample cuts nor the probe encodes it was killed inside.
     let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("work"))
         .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            let n = e.file_name().to_string_lossy().into_owned();
-            n.contains("-probe") || n.contains("-sample")
-        })
+        .flatten()
         .collect();
     assert!(
         leftovers.is_empty(),

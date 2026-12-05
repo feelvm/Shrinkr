@@ -307,7 +307,11 @@ pub fn start_scan(
         for t in &targets {
             match std::fs::metadata(t) {
                 Ok(m) if m.is_dir() => {
-                    for e in walkdir::WalkDir::new(t).into_iter().filter_map(|e| e.ok()) {
+                    for e in walkdir::WalkDir::new(t)
+                        .into_iter()
+                        .filter_entry(shrinkr_core::ffmpeg::scan_entry)
+                        .filter_map(|e| e.ok())
+                    {
                         if !e.file_type().is_file() {
                             continue;
                         }
@@ -456,7 +460,6 @@ fn run_one_job(
     keep_subs: bool,
     threshold: f64,
     threshold_policy: ThresholdPolicy,
-    tmp_root: &Path,
     job_idx: usize,
     replace: bool,
     extra_args: Vec<String>,
@@ -486,10 +489,10 @@ fn run_one_job(
     // Still images take the image branch: dedicated encoder, temp
     // extension and placement ext; the video pipeline never sees them.
     if shrinkr_core::images::is_shrinkable_image(&f.path) {
-        return run_one_image_job(tx, f, params, tmp_root, job_idx, replace, cancel);
+        return run_one_image_job(tx, f, params, replace, cancel);
     }
-    let stem = f.path.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
-    let tmp_out = tmp_root.join(format!("{}-{}.mkv", stem, job_idx));
+    let staged = shrinkr_core::ffmpeg::stage_output(&f.path)?;
+    let tmp_out = staged.path().join("output.mkv");
     let be = FfmpegBackend;
     let fname = f
         .path
@@ -517,7 +520,7 @@ fn run_one_job(
             params.preset,
             params.scale,
             shrinkr_core::hw::caps(),
-            tmp_root,
+            staged.path(),
             cancel,
         );
         if cancel.load(Ordering::Relaxed) {
@@ -549,7 +552,7 @@ fn run_one_job(
             params.scale,
             0,
             shrinkr_core::hw::caps(),
-            tmp_root,
+            staged.path(),
             cancel,
         );
         if cancel.load(Ordering::Relaxed) {
@@ -653,7 +656,8 @@ fn run_one_job(
                 name: fname.clone(),
             },
         );
-        match shrinkr_core::quality::verify(&f, &tmp_out, cancel) {
+        match shrinkr_core::quality::verify_with_audio_copy(&f, &tmp_out, &er.copied_audio, cancel)
+        {
             Ok(score) => break (er, Some(score)),
             Err(reason) => {
                 let _ = std::fs::remove_file(&tmp_out);
@@ -662,14 +666,17 @@ fn run_one_job(
                 }
                 // The sample gate sits above the full-file gate, but a
                 // whole film can still fail where three windows passed.
-                // Retry once at the old conservative baseline instead of
-                // discarding a file the user asked to protect.
+                // Retry once at the next measured pass, or the baseline
+                // when the search found no stronger passing quality.
                 if !retried
                     && cq > shrinkr_core::quality::VIDEO_CQ
                     && reason.contains("video differs too much")
                     && params.backend != shrinkr_core::pipeline::VideoBackend::CopyVideo
                 {
                     retried = true;
+                    let retry_cq = auto
+                        .and_then(|a| a.retry_cq)
+                        .unwrap_or(shrinkr_core::quality::VIDEO_CQ);
                     send(
                         tx,
                         JobMsg::ExecWarn {
@@ -677,11 +684,11 @@ fn run_one_job(
                                 "warn {fname}: auto CRF {} missed the full-file gate ({reason}); \
                                  retrying at CRF {}",
                                 encoder_crf(params.backend, cq),
-                                encoder_crf(params.backend, shrinkr_core::quality::VIDEO_CQ)
+                                encoder_crf(params.backend, retry_cq)
                             ),
                         },
                     );
-                    cq = shrinkr_core::quality::VIDEO_CQ;
+                    cq = retry_cq;
                     send(tx, JobMsg::ExecRestart { job: job_idx });
                     continue;
                 }
@@ -765,8 +772,6 @@ fn run_one_image_job(
     _tx: &UnboundedSender<JobMsg>,
     f: MediaFile,
     params: EstParams,
-    tmp_root: &Path,
-    job_idx: usize,
     replace: bool,
     cancel: &Arc<AtomicBool>,
 ) -> Result<JobOutcome, String> {
@@ -785,9 +790,8 @@ fn run_one_image_job(
             });
         }
     };
-    let stem = f.path.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
-    let tmp_out = tmp_root.join(format!("{}-{}.{}", stem, job_idx, plan.target_ext));
-    let _ = std::fs::remove_file(&tmp_out);
+    let staged = shrinkr_core::ffmpeg::stage_output(&f.path)?;
+    let tmp_out = staged.path().join(format!("output.{}", plan.target_ext));
     // The fallback may switch the plan to WebP; the returned path is the
     // temp file that actually holds the winning encode.
     let (tmp_final, outcome) = encode_image_with_fallback(
@@ -883,30 +887,6 @@ pub fn start_exec(
             );
             return;
         }
-        // Never start a batch into a folder this process can't write to:
-        // every file would fail on its output instead. `work_root` probes
-        // temp and app data, and explains a sandboxed/restricted launch
-        // (which can write nowhere in the user profile) when both fail.
-        let tmp_root = match shrinkr_core::ffmpeg::work_root() {
-            Ok(d) => d,
-            Err(e) => {
-                send(
-                    &tx,
-                    JobMsg::ExecError {
-                        job: None,
-                        msg: format!("work folder unusable, so every encode would fail: {e}"),
-                    },
-                );
-                send(
-                    &tx,
-                    JobMsg::ExecDone {
-                        freed: 0,
-                        elapsed_s: 0.0,
-                    },
-                );
-                return;
-            }
-        };
         // Work-stealing pool: workers pull
         // file indices from a shared queue so stragglers can't idle a batch.
         use std::sync::atomic::AtomicI64;
@@ -921,7 +901,6 @@ pub fn start_exec(
             let next = next.clone();
             let freed = freed.clone();
             let extra_args = extra_args.clone();
-            let tmp_root = tmp_root.clone();
             let cancel = cancel.clone();
             let skips = skips.clone();
             handles.push(thread::spawn(move || loop {
@@ -968,7 +947,6 @@ pub fn start_exec(
                     keep_subs,
                     threshold,
                     threshold_policy,
-                    &tmp_root,
                     i,
                     replace,
                     extra_args.as_ref().clone(),
@@ -1060,6 +1038,7 @@ pub fn start_bench(
     cq: u32,
     scale: shrinkr_core::pipeline::ScalePolicy,
     keep_subs: bool,
+    mode: bench::BenchMode,
     cancel: Arc<AtomicBool>,
 ) {
     thread::spawn(move || {
@@ -1072,6 +1051,7 @@ pub fn start_bench(
             cq,
             scale,
             keep_subs,
+            mode,
             false,
             &cancel,
             &|line| {
@@ -1613,14 +1593,14 @@ fn run_one_optimize(
     replace: bool,
     pdf_preset: shrinkr_core::pdf::PdfPreset,
     level: shrinkr_core::optimize::OptimizeLevel,
-    tmp_root: &Path,
     cancel: &Arc<AtomicBool>,
 ) -> Result<OptimizeOutcome, String> {
     use crate::state::OptimizeKind;
     use shrinkr_core::{optimize, pdf};
     let ext = pdf::ext_of(&item.path);
     let name = item.name();
-    let tmp = tmp_root.join(format!("opt-{job_idx}.{ext}"));
+    let staged = shrinkr_core::ffmpeg::stage_output(&item.path)?;
+    let tmp = staged.path().join(format!("output.{ext}"));
     send(
         tx,
         JobMsg::OptimizeProgress {
@@ -1726,25 +1706,6 @@ pub fn start_optimize_exec(
 ) {
     thread::spawn(move || {
         let t0 = Instant::now();
-        let tmp_root = match shrinkr_core::ffmpeg::work_root() {
-            Ok(d) => d.join("optimize"),
-            Err(e) => {
-                send(
-                    &tx,
-                    JobMsg::OptimizeError {
-                        job: None,
-                        msg: format!("work folder unusable: {e}"),
-                    },
-                );
-                send(
-                    &tx,
-                    JobMsg::OptimizeDone {
-                        elapsed_s: t0.elapsed().as_secs_f64(),
-                    },
-                );
-                return;
-            }
-        };
         let parallel = shrinkr_core::optimize::worker_count(
             indices.len(),
             indices
@@ -1762,7 +1723,6 @@ pub fn start_optimize_exec(
             let next = next.clone();
             let cancel = cancel.clone();
             let pause = pause.clone();
-            let tmp_root = tmp_root.clone();
             handles.push(thread::spawn(move || loop {
                 // Pause holds the queue at the next file; a file already
                 // inside an optimizer call cannot be suspended and runs
@@ -1783,9 +1743,7 @@ pub fn start_optimize_exec(
                 if cancel.load(Ordering::Relaxed) {
                     continue;
                 }
-                match run_one_optimize(
-                    &tx, &files[i], i, replace, pdf_preset, level, &tmp_root, &cancel,
-                ) {
+                match run_one_optimize(&tx, &files[i], i, replace, pdf_preset, level, &cancel) {
                     Ok(OptimizeOutcome::Done {
                         detail,
                         output_bytes,
@@ -1866,10 +1824,8 @@ fn run_one_convert(
             item.src_ext
         ));
     }
-    let tmp_root = std::env::temp_dir().join("shrinkr-convert");
-    let tmp_out = tmp_root.join(format!("conv-{job_idx}.tmp.{}", item.target_ext));
-    shrinkr_core::ffmpeg::ensure_output_dir(&tmp_out)?;
-    let _ = std::fs::remove_file(&tmp_out);
+    let staged = shrinkr_core::ffmpeg::stage_output(&item.path)?;
+    let tmp_out = staged.path().join(format!("output.{}", item.target_ext));
     // Documents need no probe (ffprobe can't read them) and run through
     // LibreOffice instead of ffmpeg.
     if item.kind == shrinkr_core::convert::MediaKind::Document {
@@ -2835,7 +2791,11 @@ fn apply_msg_inner(s: &mut AppState, msg: JobMsg) {
                 let note = s.bench_note.clone();
                 s.push_log(note);
             } else {
-                s.bench_note = "No NVENC row succeeded — check GPU/driver.".into();
+                s.bench_note = if measured_rows == 0 {
+                    "No benchmark row completed. See the log for details.".into()
+                } else {
+                    format!("Benchmark complete. {measured_rows} row(s) measured.")
+                };
                 let note = s.bench_note.clone();
                 s.push_log(note);
             }
@@ -3079,7 +3039,6 @@ mod regression_tests {
             false,
             0.0,
             ThresholdPolicy::Warn,
-            dir.path(),
             0,
             false,
             vec![],
@@ -3157,7 +3116,6 @@ mod regression_tests {
             false,
             0.0,
             ThresholdPolicy::Warn,
-            dir.path(),
             0,
             false,
             vec![],

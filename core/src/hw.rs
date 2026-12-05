@@ -321,45 +321,60 @@ fn gpu_label() -> String {
     }
 }
 
-/// Sample average/max GPU utilisation (%) while `running` is true.
-/// Returns (avg, max, samples). Yields (0,0,0) when nvidia-smi is missing.
-pub fn sample_gpu_util(
-    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> (u32, u32, usize) {
-    let mut vals: Vec<u32> = vec![];
-    while running.load(std::sync::atomic::Ordering::Relaxed) {
-        if let Ok(o) = crate::process::cmd("nvidia-smi")
+/// Sample NVIDIA utilization until the encode drops its stop sender.
+pub(crate) fn sample_gpu_util(stop: std::sync::mpsc::Receiver<()>) -> (u32, u32) {
+    use std::sync::mpsc::RecvTimeoutError::Timeout;
+    use std::time::Instant;
+
+    let (mut sum, mut max, mut count) = (0u64, 0, 0u64);
+    'samples: while stop.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
+        let Ok(mut child) = crate::process::cmd("nvidia-smi")
             .args([
                 "--query-gpu=utilization.gpu",
                 "--format=csv,noheader,nounits",
             ])
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output()
-        {
-            if o.status.success() {
-                let s = String::from_utf8_lossy(&o.stdout);
-                if let Some(line) = s.lines().next() {
-                    if let Ok(v) = line.trim().parse::<u32>() {
-                        vals.push(v.min(100));
-                    }
+            .spawn()
+        else {
+            break;
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None)
+                    if Instant::now() < deadline
+                        && stop.recv_timeout(Duration::from_millis(50)) == Err(Timeout) => {}
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break 'samples;
                 }
-            } else {
-                break; // no NVIDIA driver
             }
-        } else {
+        }
+        let Ok(output) = child.wait_with_output() else {
+            break;
+        };
+        if !output.status.success() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(750));
+        if let Some(value) = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .and_then(|line| line.trim().parse::<u32>().ok())
+        {
+            let value = value.min(100);
+            sum += u64::from(value);
+            max = max.max(value);
+            count += 1;
+        }
+        if stop.recv_timeout(Duration::from_millis(750)) != Err(Timeout) {
+            break;
+        }
     }
-    if vals.is_empty() {
-        (0, 0, 0)
-    } else {
-        let sum: u64 = vals.iter().map(|&v| v as u64).sum();
-        let avg = (sum / vals.len() as u64) as u32;
-        let max = *vals.iter().max().unwrap();
-        (avg, max, vals.len())
-    }
+    (sum.checked_div(count).unwrap_or_default() as u32, max)
 }
 
 #[cfg(test)]

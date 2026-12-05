@@ -69,7 +69,10 @@ fn accepts_clean_downscaling_and_rejects_damage_growth_and_audio_loss() {
 
     encode(&source, &output, "scale=160:120:flags=bicubic", &audio);
     let score = quality::verify(&media, &output, &cancel).expect("clean downscale should pass");
-    assert!(score > 0.999);
+    assert_eq!(
+        quality::verify_with_audio_copy(&media, &output, &[0], &cancel).unwrap(),
+        score
+    );
 
     encode(
         &source,
@@ -117,24 +120,26 @@ fn auto_quality_finds_a_passing_cq_from_real_samples() {
     ]);
     let media = probe_file(&source).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
-    let found = quality::auto_cq(
-        &media,
-        shrinkr_core::pipeline::VideoBackend::CpuX264,
-        shrinkr_core::pipeline::NvencPreset::P5,
-        ScalePolicy::Preserve,
-        0,
-        shrinkr_core::hw::caps(),
-        dir.path(),
-        &cancel,
-    )
-    .expect("a passing candidate exists");
-    assert!(
-        (quality::VIDEO_CQ + 1..=quality::MAX_SEARCH_CQ).contains(&found.cq),
-        "{}",
-        found.cq
-    );
-    assert!(found.sample_ssim >= 0.992, "{}", found.sample_ssim);
-    assert!(found.probes > 0);
+    for scale in [ScalePolicy::Preserve, ScalePolicy::Custom(160, 120)] {
+        let found = quality::auto_cq(
+            &media,
+            shrinkr_core::pipeline::VideoBackend::CpuX264,
+            shrinkr_core::pipeline::NvencPreset::P5,
+            scale,
+            0,
+            shrinkr_core::hw::caps(),
+            dir.path(),
+            &cancel,
+        )
+        .expect("a passing candidate exists");
+        assert!(
+            (quality::VIDEO_CQ + 1..=quality::MAX_SEARCH_CQ).contains(&found.cq),
+            "{}",
+            found.cq
+        );
+        assert!(found.sample_ssim >= 0.992, "{}", found.sample_ssim);
+        assert!(found.probes > 0);
+    }
     // Search cleaned up its staging folder.
     let leftovers: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()

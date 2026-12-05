@@ -156,7 +156,7 @@ fn extraction_verifies_the_selected_audio_instead_of_the_video_timeline() {
     ]);
     let media = probe_file(&source).unwrap();
     let output = dir.path().join("audio.m4a");
-    run_convert(
+    let result = run_convert(
         &media,
         MediaKind::Video,
         "m4a",
@@ -165,6 +165,7 @@ fn extraction_verifies_the_selected_audio_instead_of_the_video_timeline() {
         &Arc::new(AtomicBool::new(false)),
     )
     .unwrap();
+    assert!(result.copied, "fixture should exercise the remux path");
     let audio = probe_file(&output).unwrap();
     assert_eq!(audio.video_stream_count, 0);
     assert_eq!(audio.audio_stream_count, 1);
