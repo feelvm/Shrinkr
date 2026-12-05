@@ -4,6 +4,19 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing version tag to build and publish
+        required: true
+        type: string
+
+env:
+  RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+
+concurrency:
+  group: release-${{ inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -24,15 +37,23 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          tag="${{ github.ref_name }}"
+          tag="$RELEASE_TAG"
+          if [[ ! "$tag" =~ ^v[0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::Invalid release tag: $tag"
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --silent
           # Reuse any existing release for the tag (rerun, or a manually
           # created release) instead of creating a second one. The list
           # endpoint includes drafts for tokens with write access, unlike
           # a tag lookup that can be ambiguous when duplicates exist.
-          ids="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate \
-            --jq ".[] | select(.tag_name == \"$tag\") | .id")"
-          if [ -n "$ids" ]; then
-            echo "release $tag already exists (id ${ids%%$'\n'*}); reusing it"
+          drafts="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate \
+            --jq ".[] | select(.tag_name == \"$tag\") | .draft")"
+          if grep -qx false <<< "$drafts"; then
+            echo "::error::Release $tag is already public"
+            exit 1
+          elif [ -n "$drafts" ]; then
+            echo "release $tag already exists as a draft; reusing it"
           else
             gh release create "$tag" -R "$GITHUB_REPOSITORY" \
               --title "$tag" --generate-notes --draft
@@ -61,6 +82,8 @@ jobs:
       ARCHIVE: shrinkr-${{ matrix.target }}.zip
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -128,8 +151,23 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
-          curl -fsSL -o ffmpeg.zip "https://www.osxexperts.net/ffmpeg902arm.zip"
-          curl -fsSL -o ffprobe.zip "https://www.osxexperts.net/ffprobe902arm.zip"
+          mkdir sidecars
+          if ! curl -fsSL --retry 2 --max-time 60 -o ffmpeg.zip "https://www.osxexperts.net/ffmpeg902arm.zip" ||
+             ! curl -fsSL --retry 2 --max-time 60 -o ffprobe.zip "https://www.osxexperts.net/ffprobe902arm.zip"; then
+            # v1.6.1 shipped the same two osxexperts pins. Verify its
+            # published archive digest and extract only the sidecars.
+            if ! grep -Fxq '4597f0f3a397cc0027bfd03dc4dd9c3066be15943cc788370846b4305d178bcb  ffmpeg902arm.zip' FFMPEG-PINS.sha256 ||
+               ! grep -Fxq 'c765d316eb210f3c98de6f9688df784552f3f8f586090e2a8cb871be9003164e  ffprobe902arm.zip' FFMPEG-PINS.sha256; then
+              echo "::error::Existing release sidecars do not match the current macOS pins"
+              exit 1
+            fi
+            echo "::warning::macOS FFmpeg host unavailable; using the pinned v1.6.1 sidecars"
+            curl -fsSL --retry 2 --max-time 120 -o previous.zip \
+              "https://github.com/feelvm/Shrinkr/releases/download/v1.6.1/shrinkr-aarch64-apple-darwin.zip"
+            echo "9589f3ac74915811cc1f7be490391036616e4c4e0bb323e9f51c52d378ec1e1d  previous.zip" | shasum -a 256 -c -
+            unzip -j previous.zip ffmpeg ffprobe -d sidecars
+            exit 0
+          fi
           for pair in "ffmpeg.zip:ffmpeg902arm.zip" "ffprobe.zip:ffprobe902arm.zip"; do
             f="${pair%%:*}"; asset="${pair##*:}"
             expected=$(grep -E "^[0-9a-f]{64}[[:space:]]+${asset}\$" FFMPEG-PINS.sha256 | awk '{print $1}')
@@ -142,7 +180,7 @@ jobs:
               exit 1
             fi
           done
-          mkdir ffmpeg-build ffprobe-build sidecars
+          mkdir ffmpeg-build ffprobe-build
           unzip -j ffmpeg.zip -d ffmpeg-build
           unzip -j ffprobe.zip -d ffprobe-build
           cp -v "$(find ffmpeg-build -type f -name 'ffmpeg*' -print -quit)" sidecars/ffmpeg
@@ -210,7 +248,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $version = $env:RELEASE_TAG.TrimStart('v')
           ./installer/windows/build-installer.ps1 `
             -Version $version `
             -SkipBuild `
@@ -228,7 +266,7 @@ jobs:
           DMG: shrinkr-${{ matrix.target }}.dmg
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${RELEASE_TAG#v}"
           APP="Shrinkr.app"
           rm -rf "$APP" icon.iconset
           mkdir -p icon.iconset "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -277,7 +315,7 @@ jobs:
         run: |
           # The prepare job created the draft; uploads stay hidden until
           # the publish job flips it public. --clobber makes re-runs safe.
-          gh release upload "${{ github.ref_name }}" "${{ env.ARCHIVE }}" --clobber
+          gh release upload "$RELEASE_TAG" "$ARCHIVE" --clobber
 
       # Uploads to the same draft, so the DMG and the archive appear
       # together when the release is published.
@@ -287,7 +325,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload "${{ github.ref_name }}" "shrinkr-${{ matrix.target }}.dmg" --clobber
+          gh release upload "$RELEASE_TAG" "shrinkr-${{ matrix.target }}.dmg" --clobber
 
       - name: Upload installer (Windows)
         if: runner.os == 'Windows'
@@ -295,8 +333,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          gh release upload "${{ github.ref_name }}" "Shrinkr-Setup-${VERSION}-x64.exe" --clobber
+          VERSION="${RELEASE_TAG#v}"
+          gh release upload "$RELEASE_TAG" "Shrinkr-Setup-${VERSION}-x64.exe" --clobber
 
   # Runs once, after every matrix job has uploaded its artifacts, and
   # before anything is published: verify the whole user-facing download
@@ -314,7 +352,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          tag="${{ github.ref_name }}"
+          tag="$RELEASE_TAG"
           version="${tag#v}"
           rm -rf sums-tmp && mkdir sums-tmp
           gh release download "$tag" -R "$GITHUB_REPOSITORY" -D sums-tmp
@@ -352,7 +390,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          tag="${{ github.ref_name }}"
+          tag="$RELEASE_TAG"
           version="${tag#v}"
           assets="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate \
             --jq ".[] | select(.tag_name == \"$tag\") | .assets[].name")"
