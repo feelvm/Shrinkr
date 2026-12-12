@@ -30,8 +30,9 @@ automatically. Built in Rust on FFmpeg.
   Successfully shrunk files are fingerprinted by path, size and modified time
   so folder scans skip unchanged inputs instead of re-applying a lossy encode.
   The **History** tab lists every processed file since installation with its
-  folder, size and age, plus the total space those runs saved; the sidebar's
-  History card keeps the *Skip already-processed* toggle and Clear.
+  folder, size and age, plus the total space those runs saved, and can be
+  cleared there. *Skip files → Already processed* in Shrink's settings turns
+  the skip off.
 
 ## Install
 
@@ -66,14 +67,16 @@ needed for document conversion.
 
 ## Quick start
 
-Launch Shrinkr, drop files or folders onto the window, and pick a tab:
+Launch Shrinkr, pick a page on the left, and drop files or folders onto the
+window. Settings sit on the right; the bar along the bottom starts the job and
+shows its progress.
 
-| Tab | Purpose |
+| Page | Purpose |
 | --- | --- |
-| **Shrink** | Compress videos and images |
+| **Shrink** | Compress videos and images. *Benchmark encoders on this machine* sits under the file list |
 | **Convert** | Change file types |
 | **Optimize** | Shrink PDFs, losslessly optimize PNG/JPEG |
-| **Benchmark** | Measure encoder speed and size on your machine |
+| **History** | Every file shrunk since installation and the space saved |
 
 The CLI drives the same pipeline:
 
