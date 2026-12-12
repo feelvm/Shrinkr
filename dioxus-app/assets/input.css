@@ -79,9 +79,14 @@
   --radius-xl: calc(var(--radius) + 4px);
 }
 
-* {
-  border-color: var(--border);
-  outline-color: var(--ring);
+/* In the base layer so border/outline utilities (border-primary,
+   border-transparent, ...) can override it — unlayered CSS beats every
+   Tailwind layer. */
+@layer base {
+  * {
+    border-color: var(--border);
+    outline-color: var(--ring);
+  }
 }
 
 html, body {

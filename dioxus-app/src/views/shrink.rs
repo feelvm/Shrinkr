@@ -935,7 +935,7 @@ fn ShrinkSettings() -> Element {
     };
     rsx! {
         if show_video {
-            PanelSection { title: "Goal",
+            PanelSection { title: "Goal", note: "Estimates cover the videos in the list.",
                 GoalList {}
             }
         }
@@ -1110,6 +1110,9 @@ fn SliderEnds(#[props(into)] left: String, #[props(into)] right: String) -> Elem
 
 /// The three goals as a vertical list: order is the speed → size axis,
 /// and each row carries this library's own numbers.
+/// (saving, tone class, time) shown on the right of a goal row.
+type GoalNumbers = (String, &'static str, String);
+
 #[component]
 fn GoalList() -> Element {
     let mut state = use_context::<Signal<AppState>>();
@@ -1120,7 +1123,7 @@ fn GoalList() -> Element {
     let cq = s.cq;
     let preserve = s.preserve_quality;
     let has_video = s.has_videos();
-    let rows: Vec<(Goal, bool, Option<(String, &'static str, String)>)> = Goal::ALL
+    let rows: Vec<(Goal, bool, Option<GoalNumbers>)> = Goal::ALL
         .iter()
         .map(|&goal| {
             let active = match caps {
@@ -1132,12 +1135,12 @@ fn GoalList() -> Element {
                 let est = s.goal_estimate(goal);
                 let counted = est.files + est.warned;
                 if counted == 0 || est.files == 0 {
-                    ("no savings".to_string(), "text-faint", String::new())
+                    ("won't shrink".to_string(), "text-faint", String::new())
                 } else {
                     let (txt, tone) = match est.saving_frac() {
                         Some(f) if f <= 0.0 => (format!("−{:.0}%", -f * 100.0), "text-success"),
                         Some(f) => (format!("+{:.0}%", f * 100.0), "text-warning"),
-                        None => ("no savings".to_string(), "text-faint"),
+                        None => ("won't shrink".to_string(), "text-faint"),
                     };
                     (txt, tone, about_time(est.secs))
                 }
