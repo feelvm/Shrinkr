@@ -35,13 +35,13 @@ impl Goal {
         }
     }
 
-    /// Second line shown on the segment before files are loaded, once
-    /// per-goal estimates take over. Says the axis position in words.
+    /// One-line description under the goal's name: the trade-off in
+    /// words, so the list reads without knowing the encoder behind it.
     pub fn subtitle(&self) -> &'static str {
         match self {
-            Goal::Fastest => "least shrink",
-            Goal::Balanced => "default",
-            Goal::Smallest => "most shrink",
+            Goal::Fastest => "Quickest encode, least shrink",
+            Goal::Balanced => "Recommended middle ground",
+            Goal::Smallest => "Smallest files, slowest encode",
         }
     }
 
@@ -787,15 +787,20 @@ impl ConvertItem {
             && (self.media.is_some() || self.kind == MediaKind::Document)
     }
 
-    pub fn status_text(&self) -> String {
+    /// Row status. Idle rows say nothing — "queued" on a file nobody
+    /// queued read as if a run were pending. `running` is whether the
+    /// convert batch is executing.
+    pub fn status_text(&self, running: bool) -> String {
         if self.failed {
-            "failed".to_string()
+            "Failed — see Activity".to_string()
         } else if self.done {
-            "done".to_string()
+            "Done".to_string()
         } else if self.frac > 0.0 {
             format!("{:.0}%", self.frac * 100.0)
+        } else if running && self.runnable() {
+            "Waiting".to_string()
         } else {
-            "queued".to_string()
+            String::new()
         }
     }
 }
@@ -857,19 +862,23 @@ impl OptimizeItem {
         !self.done && !self.failed
     }
 
-    pub fn status_text(&self) -> String {
+    /// Row status (see [`ConvertItem::status_text`]); `running` is
+    /// whether the optimize batch is executing.
+    pub fn status_text(&self, running: bool) -> String {
         if self.failed {
-            "failed".to_string()
+            "Failed — see Activity".to_string()
         } else if self.done {
             if self.no_gain {
-                "no gain".to_string()
+                "Already optimal".to_string()
             } else {
-                "done".to_string()
+                "Done".to_string()
             }
         } else if self.frac > 0.0 {
-            "working".to_string()
+            "Working…".to_string()
+        } else if running {
+            "Waiting".to_string()
         } else {
-            "queued".to_string()
+            String::new()
         }
     }
 }
@@ -1075,6 +1084,10 @@ pub(crate) struct EstCache {
     pub plan_counts: (usize, usize, usize),
     /// Per-file verdict rows for the plan list.
     pub preflight_rows: Arc<Vec<(String, String, Preflight)>>,
+    /// Estimated output bytes per library file (index-aligned with
+    /// `files`) under the current settings, so each file row can show
+    /// its own source → output pair.
+    pub file_out: Arc<Vec<u64>>,
     /// `(eligible_input_bytes, new_bytes, byte delta, est_seconds)`.
     pub estimate: (u64, u64, i64, f64),
     /// Per-goal segment estimates (`Fastest/Balanced/Smallest`), `None`
@@ -1277,6 +1290,11 @@ impl AppState {
     /// verdict (which would imply they are queued).
     pub fn preflight_rows(&self) -> Arc<Vec<(String, String, Preflight)>> {
         Arc::clone(&self.cached().preflight_rows)
+    }
+
+    /// Estimated output size per library file (index-aligned).
+    pub fn file_estimates(&self) -> Arc<Vec<u64>> {
+        Arc::clone(&self.cached().file_out)
     }
 
     pub fn total_bytes(&self) -> u64 {
@@ -1609,6 +1627,12 @@ impl AppState {
                 })
                 .collect(),
         );
+        let file_out: Arc<Vec<u64>> = Arc::new(
+            self.files
+                .iter()
+                .map(|f| file_size_estimate(f, &p).1)
+                .collect(),
+        );
         // Cached shape of the mid-run Queue button: files still addable
         // to the running batch. Warn policy (the click is explicit), the
         // running batch's frozen settings, minus everything already
@@ -1713,6 +1737,7 @@ impl AppState {
             eligible,
             plan_counts,
             preflight_rows,
+            file_out,
             estimate,
             goals,
             queueable,
@@ -2581,14 +2606,16 @@ mod tests {
             4096,
             OptimizeKind::Pdf,
         );
-        assert_eq!(item.status_text(), "queued");
+        // Idle rows stay quiet; "Waiting" only while a batch runs.
+        assert_eq!(item.status_text(false), "");
+        assert_eq!(item.status_text(true), "Waiting");
         assert!(item.runnable());
         item.frac = 0.05;
-        assert_eq!(item.status_text(), "working");
+        assert_eq!(item.status_text(true), "Working…");
         item.done = true;
         item.frac = 1.0;
         item.no_gain = true;
-        assert_eq!(item.status_text(), "no gain");
+        assert_eq!(item.status_text(false), "Already optimal");
         assert!(!item.runnable());
     }
 

@@ -3,67 +3,44 @@
 
 @custom-variant dark (&:is(.dark *));
 
-:root {
-  --radius: 0.625rem;
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.145 0 0);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.145 0 0);
-  --popover: oklch(0.985 0 0);
-  --popover-foreground: oklch(0.145 0 0);
-  --primary: oklch(0.205 0 0);
-  --primary-foreground: oklch(0.985 0 0);
-  --primary-light: oklch(0.95 0 0);
-  --primary-dark: oklch(0.145 0 0);
-  --secondary: oklch(0.92 0 0);
-  --secondary-foreground: oklch(0.205 0 0);
-  --muted: oklch(0.985 0 0);
-  --muted-foreground: oklch(0.556 0 0);
-  --accent: oklch(0.97 0 0);
-  --accent-foreground: oklch(0.205 0 0);
-  --destructive: oklch(0.577 0.245 27.325);
-  --destructive-foreground: oklch(0.985 0 0);
-  --border: oklch(0.922 0 0);
-  --input: oklch(0.922 0 0);
-  --ring: oklch(0.708 0 0);
-  --success: oklch(0.65 0.16 145);
-  --success-foreground: oklch(0.985 0 0);
-  --warning: oklch(0.65 0.16 55);
-  --warning-foreground: oklch(0.985 0 0);
-  --info: oklch(0.55 0.18 250);
-  --info-foreground: oklch(0.985 0 0);
-  --slider-track: oklch(0.9 0 0);
-}
-
+/* Shrinkr palette: graphite slate surfaces, one saffron accent for the
+   thing you act on (primary buttons, the shrink meter, the active page),
+   mint for bytes saved, orange for growth, coral for failure. The app is
+   dark-only; `.dark` is kept as an alias so vendored components that
+   use `dark:` variants resolve to the same values. */
+:root,
 .dark {
-  --background: oklch(0.145 0 0);
-  --foreground: oklch(0.985 0 0);
-  --card: oklch(0.205 0 0);
-  --card-foreground: oklch(0.985 0 0);
-  --popover: oklch(0.205 0 0);
-  --popover-foreground: oklch(0.985 0 0);
-  --primary: oklch(0.922 0 0);
-  --primary-foreground: oklch(0.205 0 0);
-  --primary-light: oklch(0.3 0 0);
-  --primary-dark: oklch(0.985 0 0);
-  --secondary: oklch(0.269 0 0);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.269 0 0);
-  --muted-foreground: oklch(0.708 0 0);
-  --accent: oklch(0.269 0 0);
-  --accent-foreground: oklch(0.985 0 0);
-  --destructive: oklch(0.704 0.191 22.216);
-  --destructive-foreground: oklch(0.985 0 0);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.556 0 0);
-  --success: oklch(0.65 0.16 145);
-  --success-foreground: oklch(0.205 0 0);
-  --warning: oklch(0.65 0.16 55);
-  --warning-foreground: oklch(0.205 0 0);
-  --info: oklch(0.65 0.18 250);
-  --info-foreground: oklch(0.985 0 0);
-  --slider-track: oklch(0.25 0 0);
+  --radius: 0.5rem;
+  --rail: #17191e;
+  --background: #1b1e24;
+  --foreground: #e8ebf0;
+  --card: #21252c;
+  --card-foreground: #e8ebf0;
+  --popover: #262a32;
+  --popover-foreground: #e8ebf0;
+  --primary: #f2b53c;
+  --primary-foreground: #1d1a12;
+  --primary-light: #3a3222;
+  --primary-dark: #f7c968;
+  --secondary: #2b3039;
+  --secondary-foreground: #e8ebf0;
+  --muted: #2b3039;
+  --muted-foreground: #9aa2b1;
+  --faint: #6f7785;
+  --accent: #2f3540;
+  --accent-foreground: #e8ebf0;
+  --destructive: #ef6b6b;
+  --destructive-foreground: #1b1e24;
+  --border: #30363f;
+  --input: #3a414c;
+  --ring: #f2b53c;
+  --success: #5ccf9e;
+  --success-foreground: #10241b;
+  --warning: #f0904e;
+  --warning-foreground: #2a170a;
+  --info: #78b4f2;
+  --info-foreground: #0f1a26;
+  --slider-track: #3a414c;
 }
 
 @theme inline {
@@ -94,6 +71,8 @@
   --color-warning-foreground: var(--warning-foreground);
   --color-info: var(--info);
   --color-info-foreground: var(--info-foreground);
+  --color-rail: var(--rail);
+  --color-faint: var(--faint);
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
@@ -106,26 +85,83 @@
 }
 
 html, body {
-  height: 100%;
-  margin: 0;
-}
-
-body {
   background-color: var(--background);
   color: var(--foreground);
-  font-family: ui-sans-serif, system-ui, sans-serif;
+  /* Native UI faces: Segoe UI Variable on Windows 11, SF Pro on macOS,
+     the desktop's UI font on Linux. A desktop utility should read like
+     the OS it runs on. */
+  font-family: "Segoe UI Variable Text", "Segoe UI", -apple-system,
+    BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
-/* Scrollbars stay functional but invisible: panels still scroll by
-   wheel/trackpad/keyboard without the grey native bar intruding on the
-   dark UI. */
+/* Text you may want to copy (file names, paths, the activity log). */
+.selectable {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+input,
+textarea {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.num {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Thin scrollbars that appear on scrollable panes: a list you can't tell
+   scrolls is a list whose bottom rows don't exist. */
 * {
-  scrollbar-width: none;
-  -ms-overflow-style: none;
+  scrollbar-width: thin;
+  scrollbar-color: #3d4450 transparent;
 }
 
 *::-webkit-scrollbar {
-  display: none;
-  width: 0;
-  height: 0;
+  width: 10px;
+  height: 10px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: #3a404b;
+  border-radius: 999px;
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: #4b5361;
+  background-clip: padding-box;
+  border: 3px solid transparent;
+}
+
+select {
+  color-scheme: dark;
+}
+
+/* The shrink meter's "saved" stretch: diagonal hatching reads as space
+   given back, distinct from the solid output fill. */
+.meter-saved {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    color-mix(in srgb, var(--success) 55%, transparent) 0 2px,
+    transparent 2px 6px
+  );
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0ms !important;
+    animation-duration: 0ms !important;
+  }
 }

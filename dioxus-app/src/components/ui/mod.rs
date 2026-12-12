@@ -6,7 +6,7 @@
 //! Only the pieces the app uses are re-exported; the rest stay
 //! available for future screens.
 
-#![allow(unused_imports)]
+#![allow(unused_imports, dead_code)]
 
 pub mod alert;
 pub mod badge;
