@@ -126,6 +126,17 @@ fn ConvertList() -> Element {
                     let options = f.feasible_options();
                     let est = f.estimate_text();
                     let unconvertible = options.is_empty();
+                    let stub_label = if !target.is_empty()
+                        && !options.iter().any(|t| t.ext == target)
+                    {
+                        if f.is_source_format(&target) {
+                            format!("No change (.{src})")
+                        } else {
+                            format!("{} (unavailable)", target.to_uppercase())
+                        }
+                    } else {
+                        String::new()
+                    };
                     let is_doc = f.kind == MediaKind::Document;
                     let video_opts: Vec<_> = options
                         .iter()
@@ -194,8 +205,12 @@ fn ConvertList() -> Element {
                                             let v = e.value();
                                             if let Some(item) = state.write().convert_files.get_mut(i) {
                                                 item.target_ext = v;
+                                                item.left_out = None;
                                             }
                                         },
+                                        if !stub_label.is_empty() {
+                                            option { value: "{target}", selected: true, "{stub_label}" }
+                                        }
                                         if grouped {
                                             optgroup { label: "Video",
                                                 for t in video_opts.iter() {
@@ -255,6 +270,14 @@ fn ConvertSettings() -> Element {
     let replace = s.convert_replace;
     let executing = s.convert_executing;
     let caps_ready = s.convert_caps_ready;
+    let bulk_groups = if executing {
+        Vec::new()
+    } else {
+        s.convert_bulk_groups()
+            .into_iter()
+            .filter(|g| g.indices.len() > 1)
+            .collect::<Vec<_>>()
+    };
     drop(s);
     let (caps_summary, has_office) = if caps_ready {
         let c = shrinkr_core::convert::caps();
@@ -263,6 +286,47 @@ fn ConvertSettings() -> Element {
         (String::new(), true)
     };
     rsx! {
+        if !bulk_groups.is_empty() {
+            PanelSection { title: "Bulk convert",
+                for group in bulk_groups {
+                    {
+                        let kind = group.kind;
+                        let count = group.indices.len();
+                        let current = group.current.clone();
+                        let options = group.options.clone();
+                        rsx! {
+                            Field {
+                                key: "{kind.label()}",
+                                label: "{kind.label()}",
+                                value: plural(count, "file"),
+                                select {
+                                    class: "{SELECT_CLS}",
+                                    "aria-label": "Convert all {kind.label()} to",
+                                    disabled: executing,
+                                    onchange: move |e: FormEvent| {
+                                        let v = e.value();
+                                        if !v.is_empty() {
+                                            state.write().apply_convert_bulk(kind, &v);
+                                        }
+                                    },
+                                    if current.is_none() {
+                                        option { value: "", selected: true, disabled: true, "Mixed formats" }
+                                    }
+                                    for opt in options.iter() {
+                                        option {
+                                            key: "{opt.ext}",
+                                            value: "{opt.ext}",
+                                            selected: current.as_deref() == Some(opt.ext.as_str()),
+                                            "{opt.label}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         PanelSection { title: "Output",
             Field {
                 label: "Originals",
@@ -319,6 +383,11 @@ fn ConvertActionBar() -> Element {
         .sum();
     let finished = s.convert_files.iter().filter(|f| f.done).count();
     let failed = s.convert_files.iter().filter(|f| f.failed).count();
+    let unchanged = s
+        .convert_files
+        .iter()
+        .filter(|f| f.left_out.is_some())
+        .count();
     drop(s);
     if executing {
         let run_total = (done_run + ready).max(1);
@@ -353,6 +422,9 @@ fn ConvertActionBar() -> Element {
     let mut parts = vec![];
     if total > 0 {
         parts.push(format!("{ready} of {total} ready"));
+    }
+    if unchanged > 0 {
+        parts.push(format!("{unchanged} unchanged"));
     }
     if finished > 0 {
         parts.push(format!("{finished} done"));

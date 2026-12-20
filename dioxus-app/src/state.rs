@@ -688,6 +688,18 @@ pub struct AppState {
     pub est_cache: std::sync::Mutex<Option<std::sync::Arc<EstCache>>>,
 }
 
+/// Normalized extension for same-format checks: core treats `.jpeg` and
+/// `.jpg` as one image format, so a bulk pick of `jpg` leaves `.jpeg`
+/// sources alone too.
+fn normalized_ext(ext: &str) -> String {
+    let ext = ext.to_lowercase();
+    if ext == "jpeg" {
+        "jpg".to_string()
+    } else {
+        ext
+    }
+}
+
 /// One file in the Convert tab.
 #[derive(Clone, Debug)]
 pub struct ConvertItem {
@@ -697,8 +709,14 @@ pub struct ConvertItem {
     pub src_ext: String,
     /// Probed media (None until the worker probes it).
     pub media: Option<MediaFile>,
-    /// Chosen output extension (always a feasible target).
+    /// Chosen output extension. Equals the source format when a bulk pick
+    /// leaves the file as it is (see `left_out`).
     pub target_ext: String,
+    /// Why a bulk pick left this file out of the queue: it already has the
+    /// chosen format, or cannot produce it (e.g. extracting audio from a
+    /// silent video). Cleared when the row picks a target or a new bulk
+    /// pick applies.
+    pub left_out: Option<String>,
     pub frac: f64,
     pub done: bool,
     pub failed: bool,
@@ -714,6 +732,7 @@ impl ConvertItem {
             src_ext,
             media: None,
             target_ext: String::new(),
+            left_out: None,
             frac: 0.0,
             done: false,
             failed: false,
@@ -760,10 +779,19 @@ impl ConvertItem {
             .collect()
     }
 
+    /// Whether `ext` is the file's own format (converting to it is a
+    /// no-op). `.jpeg` and `.jpg` count as the same format.
+    pub fn is_source_format(&self, ext: &str) -> bool {
+        normalized_ext(&self.src_ext) == ext.to_lowercase()
+    }
+
     /// `→ 12.1 MB (−8%)` estimate label, or a probing placeholder.
     /// Documents carry no probe (ffprobe can't read them) — their
     /// estimate comes from the byte count alone.
     pub fn estimate_text(&self) -> String {
+        if self.left_out.is_some() {
+            return "No change".to_string();
+        }
         if self.target_ext.is_empty() {
             return "probing…".to_string();
         }
@@ -777,11 +805,12 @@ impl ConvertItem {
         }
     }
 
-    /// Ready to run: a feasible target picked, not done/failed, and —
-    /// for ffmpeg kinds — probed. Documents need no probe (ffprobe
-    /// cannot read them; LibreOffice does the work).
+    /// Ready to run: a feasible target picked, not left out/done/failed,
+    /// and — for ffmpeg kinds — probed. Documents need no probe
+    /// (ffprobe cannot read them; LibreOffice does the work).
     pub fn runnable(&self) -> bool {
         !self.target_ext.is_empty()
+            && self.left_out.is_none()
             && !self.done
             && !self.failed
             && (self.media.is_some() || self.kind == MediaKind::Document)
@@ -795,6 +824,8 @@ impl ConvertItem {
             "Failed — see Activity".to_string()
         } else if self.done {
             "Done".to_string()
+        } else if let Some(reason) = &self.left_out {
+            reason.clone()
         } else if self.frac > 0.0 {
             format!("{:.0}%", self.frac * 100.0)
         } else if running && self.runnable() {
@@ -803,6 +834,98 @@ impl ConvertItem {
             String::new()
         }
     }
+}
+
+/// Which pending rows a bulk output pick applies to. Documents split by
+/// family so Word, spreadsheet and presentation targets never cross.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ConvertBulkKind {
+    Video,
+    Audio,
+    Image,
+    Subtitle,
+    Documents,
+    Spreadsheets,
+    Presentations,
+}
+
+impl ConvertBulkKind {
+    const ALL: [ConvertBulkKind; 7] = [
+        ConvertBulkKind::Video,
+        ConvertBulkKind::Audio,
+        ConvertBulkKind::Image,
+        ConvertBulkKind::Subtitle,
+        ConvertBulkKind::Documents,
+        ConvertBulkKind::Spreadsheets,
+        ConvertBulkKind::Presentations,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ConvertBulkKind::Video => "Videos",
+            ConvertBulkKind::Audio => "Audio",
+            ConvertBulkKind::Image => "Images",
+            ConvertBulkKind::Subtitle => "Subtitles",
+            ConvertBulkKind::Documents => "Documents",
+            ConvertBulkKind::Spreadsheets => "Spreadsheets",
+            ConvertBulkKind::Presentations => "Presentations",
+        }
+    }
+
+    fn of(item: &ConvertItem) -> Self {
+        match item.kind {
+            MediaKind::Video => ConvertBulkKind::Video,
+            MediaKind::Audio => ConvertBulkKind::Audio,
+            MediaKind::Image => ConvertBulkKind::Image,
+            MediaKind::Subtitle => ConvertBulkKind::Subtitle,
+            MediaKind::Document => {
+                match shrinkr_core::convert::doc_family(&normalized_ext(&item.src_ext)) {
+                    Some(shrinkr_core::convert::DocFamily::Calc) => ConvertBulkKind::Spreadsheets,
+                    Some(shrinkr_core::convert::DocFamily::Impress) => {
+                        ConvertBulkKind::Presentations
+                    }
+                    _ => ConvertBulkKind::Documents,
+                }
+            }
+        }
+    }
+
+    fn pool(self) -> Vec<shrinkr_core::convert::ConvertTarget> {
+        use shrinkr_core::convert::{
+            audio_targets, doc_targets, targets_for, DocFamily, MediaKind as Kind,
+        };
+        match self {
+            ConvertBulkKind::Video => {
+                let mut pool = targets_for(Kind::Video);
+                pool.extend(audio_targets());
+                pool
+            }
+            ConvertBulkKind::Audio => audio_targets(),
+            ConvertBulkKind::Image => targets_for(Kind::Image),
+            ConvertBulkKind::Subtitle => targets_for(Kind::Subtitle),
+            ConvertBulkKind::Documents => doc_targets(DocFamily::Word),
+            ConvertBulkKind::Spreadsheets => doc_targets(DocFamily::Calc),
+            ConvertBulkKind::Presentations => doc_targets(DocFamily::Impress),
+        }
+    }
+}
+
+/// One output type offered by a bulk-convert select.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConvertBulkOption {
+    pub ext: String,
+    pub label: String,
+}
+
+/// The pending files of one kind in the Convert list, with every output
+/// type at least one of them can produce and the extension they currently
+/// share (`None` when mixed).
+#[derive(Clone, Debug)]
+pub struct ConvertBulkGroup {
+    pub kind: ConvertBulkKind,
+    pub indices: Vec<usize>,
+    pub options: Vec<ConvertBulkOption>,
+    pub current: Option<String>,
 }
 
 /// One file in the Optimize tab: a PDF or a losslessly optimizable image.
@@ -1144,6 +1267,122 @@ impl AppState {
         self.probe_done = 0;
         self.probe_total = 0;
         dropped
+    }
+
+    /// Pending Convert rows grouped by kind for the sidebar's bulk output
+    /// selects. Done and failed rows are left out; each group lists the
+    /// union of its rows' feasible outputs in canonical order, plus a
+    /// no-change option when every row shares one source format.
+    pub fn convert_bulk_groups(&self) -> Vec<ConvertBulkGroup> {
+        let caps = shrinkr_core::convert::caps();
+        let mut groups = Vec::new();
+        for kind in ConvertBulkKind::ALL {
+            let indices: Vec<usize> = self
+                .convert_files
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| !f.done && !f.failed && ConvertBulkKind::of(f) == kind)
+                .map(|(i, _)| i)
+                .collect();
+            if indices.is_empty() {
+                continue;
+            }
+            let pool = kind.pool();
+            let mut options: Vec<ConvertBulkOption> = Vec::new();
+            let first_src = normalized_ext(&self.convert_files[indices[0]].src_ext);
+            let same_source = indices
+                .iter()
+                .all(|&i| normalized_ext(&self.convert_files[i].src_ext) == first_src);
+            if same_source {
+                options.push(ConvertBulkOption {
+                    ext: first_src.clone(),
+                    label: format!("No change (.{first_src})"),
+                });
+            }
+            for t in &pool {
+                if !(caps.has_muxer(t.muxer) && caps.has_encoder(t.encoder)) {
+                    continue;
+                }
+                let reachable = indices.iter().any(|&i| {
+                    let f = &self.convert_files[i];
+                    let has_audio = !f.media.as_ref().is_some_and(|m| m.audio_stream_count == 0);
+                    !f.is_source_format(t.ext)
+                        && (!shrinkr_core::convert::is_audio_extract(f.kind, t.ext) || has_audio)
+                });
+                if reachable && !options.iter().any(|o| o.ext == t.ext) {
+                    options.push(ConvertBulkOption {
+                        ext: t.ext.to_string(),
+                        label: format!("{} (.{})", t.label, t.ext),
+                    });
+                }
+            }
+            let first_target = self.convert_files[indices[0]].target_ext.to_lowercase();
+            let current = if !first_target.is_empty()
+                && indices.iter().all(|&i| {
+                    self.convert_files[i]
+                        .target_ext
+                        .eq_ignore_ascii_case(&first_target)
+                }) {
+                Some(first_target)
+            } else {
+                None
+            };
+            if let Some(c) = &current {
+                if !options.iter().any(|o| &o.ext == c) {
+                    let label = pool
+                        .iter()
+                        .find(|t| t.ext == c.as_str())
+                        .map(|t| format!("{} (.{})", t.label, t.ext))
+                        .unwrap_or_else(|| c.to_uppercase());
+                    options.push(ConvertBulkOption {
+                        ext: c.clone(),
+                        label,
+                    });
+                }
+            }
+            groups.push(ConvertBulkGroup {
+                kind,
+                indices,
+                options,
+                current,
+            });
+        }
+        groups
+    }
+
+    /// Apply one output extension to every pending Convert row of `kind`.
+    /// Rows already in that format stay out of the queue; rows that cannot
+    /// produce it are also left out with a reason instead of running with a
+    /// stale target.
+    pub fn apply_convert_bulk(&mut self, kind: ConvertBulkKind, target_ext: &str) {
+        let ext = target_ext.to_lowercase();
+        if ext.is_empty() {
+            return;
+        }
+        for item in &mut self.convert_files {
+            if item.done || item.failed || ConvertBulkKind::of(item) != kind {
+                continue;
+            }
+            if item.is_source_format(&ext) {
+                item.target_ext = ext.clone();
+                item.left_out = Some(format!("Already .{ext}"));
+            } else if item.feasible_exts().iter().any(|e| e == &ext) {
+                item.target_ext = ext.clone();
+                item.left_out = None;
+            } else if item.kind == MediaKind::Video
+                && shrinkr_core::convert::is_audio_extract(item.kind, &ext)
+                && item
+                    .media
+                    .as_ref()
+                    .is_some_and(|m| m.audio_stream_count == 0)
+            {
+                item.target_ext = ext.clone();
+                item.left_out = Some("No audio to extract".to_string());
+            } else {
+                item.target_ext = ext.clone();
+                item.left_out = Some(format!("Can't convert to .{ext}"));
+            }
+        }
     }
 
     /// Quality protection leaves resolution and the requested audio target
@@ -2581,6 +2820,157 @@ mod tests {
         let (none, dropped) = pop_next_segment(&mut s.pending, &skips);
         assert!(none.is_none());
         assert_eq!(dropped, 0);
+    }
+
+    #[test]
+    fn bulk_convert_updates_pending_rows_and_leaves_matching_format_out() {
+        let caps = shrinkr_core::convert::caps();
+        if !(caps.has_muxer("mp4") && caps.has_encoder("libx264")) {
+            return;
+        }
+        let mut s = app();
+        let item = |name: &str, ext: &str, target: &str| {
+            let mut it = ConvertItem::new(PathBuf::from(name), 1_000, MediaKind::Video, ext.into());
+            it.media = Some(video());
+            it.target_ext = target.into();
+            it
+        };
+        let mut finished = item("done.avi", "avi", "webm");
+        finished.done = true;
+        s.convert_files = vec![
+            item("a.mov", "mov", "mp4"),
+            item("b.mp4", "mp4", "mkv"),
+            item("c.mkv", "mkv", "mp4"),
+            finished,
+        ];
+        assert!(s.convert_files[1].runnable());
+        let groups = s.convert_bulk_groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].kind, ConvertBulkKind::Video);
+        assert_eq!(groups[0].indices, vec![0, 1, 2]);
+        assert!(groups[0].current.is_none());
+        assert!(groups[0].options.iter().any(|o| o.ext == "mp4"));
+
+        s.apply_convert_bulk(ConvertBulkKind::Video, "mp4");
+        assert_eq!(s.convert_files[0].target_ext, "mp4");
+        assert!(s.convert_files[0].left_out.is_none());
+        assert_eq!(s.convert_files[1].target_ext, "mp4");
+        assert_eq!(s.convert_files[1].left_out.as_deref(), Some("Already .mp4"));
+        assert_eq!(s.convert_files[1].status_text(false), "Already .mp4");
+        assert!(!s.convert_files[1].runnable());
+        assert_eq!(s.convert_files[2].target_ext, "mp4");
+        assert!(s.convert_files[2].left_out.is_none());
+        assert_eq!(s.convert_files[3].target_ext, "webm");
+
+        let groups = s.convert_bulk_groups();
+        assert_eq!(groups[0].current.as_deref(), Some("mp4"));
+        assert!(groups[0].options.iter().any(|o| o.ext == "mp4"));
+    }
+
+    #[test]
+    fn bulk_convert_offers_no_change_when_every_row_shares_a_source_format() {
+        let mut s = app();
+        let mut a = ConvertItem::new(
+            PathBuf::from("a.mp4"),
+            1_000,
+            MediaKind::Video,
+            "mp4".into(),
+        );
+        a.target_ext = "mkv".into();
+        let mut b = a.clone();
+        b.path = PathBuf::from("b.mp4");
+        s.convert_files = vec![a, b];
+        let groups = s.convert_bulk_groups();
+        assert_eq!(groups[0].current.as_deref(), Some("mkv"));
+        assert!(groups[0]
+            .options
+            .iter()
+            .any(|o| o.ext == "mp4" && o.label == "No change (.mp4)"));
+        s.apply_convert_bulk(ConvertBulkKind::Video, "mp4");
+        assert!(s
+            .convert_files
+            .iter()
+            .all(|f| f.left_out.as_deref() == Some("Already .mp4")));
+        let groups = s.convert_bulk_groups();
+        assert_eq!(groups[0].current.as_deref(), Some("mp4"));
+        assert!(groups[0].options.iter().any(|o| o.ext == "mp4"));
+    }
+
+    #[test]
+    fn bulk_convert_leaves_out_silent_video_for_audio_extraction() {
+        let caps = shrinkr_core::convert::caps();
+        if !(caps.has_muxer("mp3") && caps.has_encoder("libmp3lame")) {
+            return;
+        }
+        let mut s = app();
+        let mut silent_media = video();
+        silent_media.audio_stream_count = 0;
+        let mut silent = ConvertItem::new(
+            PathBuf::from("silent.mp4"),
+            1_000,
+            MediaKind::Video,
+            "mp4".into(),
+        );
+        silent.media = Some(silent_media);
+        silent.target_ext = "mkv".into();
+        let mut sound = ConvertItem::new(
+            PathBuf::from("sound.mkv"),
+            1_000,
+            MediaKind::Video,
+            "mkv".into(),
+        );
+        sound.media = Some(video());
+        sound.target_ext = "mp4".into();
+        s.convert_files = vec![silent, sound];
+        let groups = s.convert_bulk_groups();
+        assert!(groups[0].options.iter().any(|o| o.ext == "mp3"));
+        s.apply_convert_bulk(ConvertBulkKind::Video, "mp3");
+        assert_eq!(s.convert_files[0].target_ext, "mp3");
+        assert_eq!(
+            s.convert_files[0].left_out.as_deref(),
+            Some("No audio to extract")
+        );
+        assert!(!s.convert_files[0].runnable());
+        assert_eq!(s.convert_files[1].target_ext, "mp3");
+        assert!(s.convert_files[1].left_out.is_none());
+        assert!(s.convert_files[1].runnable());
+    }
+
+    #[test]
+    fn bulk_convert_groups_documents_by_family() {
+        let mut s = app();
+        let doc = |name: &str, ext: &str| {
+            let mut item =
+                ConvertItem::new(PathBuf::from(name), 1_000, MediaKind::Document, ext.into());
+            item.target_ext = "pdf".into();
+            item
+        };
+        s.convert_files = vec![
+            doc("a.docx", "docx"),
+            doc("b.xlsx", "xlsx"),
+            doc("c.pptx", "pptx"),
+            doc("d.odt", "odt"),
+        ];
+        let groups = s.convert_bulk_groups();
+        let kinds: Vec<ConvertBulkKind> = groups.iter().map(|g| g.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ConvertBulkKind::Documents,
+                ConvertBulkKind::Spreadsheets,
+                ConvertBulkKind::Presentations
+            ]
+        );
+        assert_eq!(groups[0].indices, vec![0, 3]);
+        assert_eq!(groups[1].indices, vec![1]);
+        assert_eq!(groups[2].indices, vec![2]);
+        s.apply_convert_bulk(ConvertBulkKind::Spreadsheets, "xlsx");
+        assert_eq!(s.convert_files[1].target_ext, "xlsx");
+        assert_eq!(
+            s.convert_files[1].left_out.as_deref(),
+            Some("Already .xlsx")
+        );
+        assert_eq!(s.convert_files[0].target_ext, "pdf");
     }
 
     #[test]

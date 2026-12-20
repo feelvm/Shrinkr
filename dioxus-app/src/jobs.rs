@@ -2644,11 +2644,7 @@ fn apply_msg_inner(s: &mut AppState, msg: JobMsg) {
         }
         JobMsg::ConvertScanDone => {
             s.convert_scanning = false;
-            let ready = s
-                .convert_files
-                .iter()
-                .filter(|f| !f.target_ext.is_empty() && !f.done && !f.failed)
-                .count();
+            let ready = s.convert_files.iter().filter(|f| f.runnable()).count();
             s.push_log(format!("Convert ready: {} file(s) convertible.", ready));
         }
         JobMsg::ConvertProgress { job, frac } => {
