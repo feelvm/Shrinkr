@@ -268,6 +268,19 @@ fn progress_due(frac: f64) -> bool {
         .is_ok()
 }
 
+/// Fold one ffmpeg progress event into a UI position tick. FFmpeg emits the
+/// `fps=` line a moment before `out_time_ms=`, so remember the rate and
+/// attach it to the next position tick instead of sending it as its own
+/// message: otherwise the fps line takes the one global progress slot and
+/// drops the position line that follows.
+fn fold_progress(frac: f64, fps: f64, last_fps: &AtomicU64) -> Option<(f64, f64)> {
+    if frac < 0.0 {
+        last_fps.store(fps.to_bits(), Ordering::Relaxed);
+        return None;
+    }
+    Some((frac, f64::from_bits(last_fps.load(Ordering::Relaxed))))
+}
+
 /// Startup warmup, off the UI thread: the two tool probes and the GPU /
 /// converter capability detections that used to run synchronously during
 /// the first render (a hung driver held the window up to 80 s). Reports
@@ -566,6 +579,7 @@ fn run_one_job(
     send(tx, JobMsg::ExecRestart { job: job_idx });
     let mut retried = false;
     let mut gain_retries = 0u32;
+    let last_fps = AtomicU64::new(0);
     let (er, score) = loop {
         let r = be.encode(
             &f,
@@ -580,20 +594,21 @@ fn run_one_job(
             params.all_audio,
             grain_strength,
             &|p| {
-                // frac>=0 carries position; fps-only lines (frac<0) refresh
-                // the rate while keeping the last position. Coalesced
-                // through the global gate: every message is a full UI
-                // re-render, so parallel workers must not each tick at
-                // their own rate.
-                if progress_due(p.frac) {
-                    send(
-                        tx,
-                        JobMsg::ExecProgress {
-                            job: job_idx,
-                            frac: p.frac,
-                            fps: p.fps,
-                        },
-                    );
+                // frac>=0 carries position; fps-only lines (frac<0) are
+                // folded into the next position tick. Coalesced through the
+                // global gate: every message is a full UI re-render, so
+                // parallel workers must not each tick at their own rate.
+                if let Some((frac, fps)) = fold_progress(p.frac, p.fps, &last_fps) {
+                    if progress_due(frac) {
+                        send(
+                            tx,
+                            JobMsg::ExecProgress {
+                                job: job_idx,
+                                frac,
+                                fps,
+                            },
+                        );
+                    }
                 }
             },
             cancel,
@@ -2920,6 +2935,16 @@ mod regression_tests {
         // The list no longer has the queued index.
         assert!(!start_optimize_batch(&mut s, tx, batch()));
         assert!(!s.optimize_executing);
+    }
+
+    #[test]
+    fn fold_progress_keeps_the_position_tick_after_an_fps_line() {
+        let last = AtomicU64::new(0);
+        // FFmpeg emits fps= just before out_time_ms= in each block.
+        assert_eq!(fold_progress(-1.0, 24.5, &last), None);
+        assert_eq!(fold_progress(0.25, 0.0, &last), Some((0.25, 24.5)));
+        assert_eq!(fold_progress(-1.0, 30.0, &last), None);
+        assert_eq!(fold_progress(1.0, 0.0, &last), Some((1.0, 30.0)));
     }
 
     #[test]
