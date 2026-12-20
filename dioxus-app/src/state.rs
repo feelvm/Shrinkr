@@ -949,6 +949,67 @@ pub struct ConvertBulkGroup {
     pub current: Option<String>,
 }
 
+/// Per-file wall-time model for the Convert batch ETA. Mirrors the
+/// copy-first strategy: remuxes are size-bound, re-encoded videos follow
+/// the target codec's throughput, audio-only passes are much faster than
+/// realtime, and stills/subtitles/documents use flat per-file costs.
+fn convert_file_secs(item: &ConvertItem) -> f64 {
+    use shrinkr_core::convert::{copy_compatible, is_audio_extract, MediaKind as Kind};
+    if item.target_ext.is_empty() {
+        return 0.0;
+    }
+    match item.kind {
+        Kind::Image => 0.35,
+        Kind::Subtitle => 0.2,
+        Kind::Document => 3.0 + item.bytes as f64 / (25.0 * 1024.0 * 1024.0),
+        Kind::Video | Kind::Audio => {
+            let Some(m) = &item.media else {
+                return 1.5;
+            };
+            if copy_compatible(m, item.kind, &item.target_ext) {
+                // Stream-copy remuxes are mostly disk I/O.
+                0.2 + m.bytes as f64 / (250.0 * 1024.0 * 1024.0)
+            } else if item.kind == Kind::Video && is_audio_extract(item.kind, &item.target_ext) {
+                0.3 + m.duration_s.max(0.0) / 80.0
+            } else if item.kind == Kind::Audio {
+                0.3 + m.duration_s.max(0.0) / 60.0
+            } else {
+                let (w, h) = m.display_dims();
+                let pixels = f64::from(w.max(2)) * f64::from(h.max(2));
+                let fps_1080p = if item.target_ext == "webm" {
+                    8.0
+                } else {
+                    120.0
+                };
+                let fps = fps_1080p * area_factor(pixels);
+                0.5 + m.total_frames().max(1.0) / fps
+            }
+        }
+    }
+}
+
+/// Remaining Convert work in wall seconds. `use_progress` subtracts each
+/// running row's reported fraction; the idle estimate passes `false`.
+fn convert_queue_secs(files: &[ConvertItem], use_progress: bool) -> Option<f64> {
+    let mut pending = 0usize;
+    let mut work = 0.0;
+    for f in files.iter().filter(|f| f.runnable()) {
+        pending += 1;
+        let frac = if use_progress {
+            f.frac.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        work += (convert_file_secs(f) * (1.0 - frac)).max(0.0);
+    }
+    if pending == 0 {
+        return None;
+    }
+    // Convert runs at most two workers; reuse the shared-engine gain used
+    // by the Shrink ETA instead of assuming perfect two-times scaling.
+    Some(work / parallel_gain(2.min(pending)))
+}
+
 /// One file in the Optimize tab: a PDF or a losslessly optimizable image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptimizeKind {
@@ -1427,6 +1488,21 @@ impl AppState {
                 item.left_out = Some(format!("Can't convert to .{ext}"));
             }
         }
+    }
+
+    /// Estimated wall seconds left in the running Convert batch. `None`
+    /// when no conversion is running or nothing runnable remains.
+    pub fn convert_remaining_secs(&self) -> Option<f64> {
+        if !self.convert_executing {
+            return None;
+        }
+        convert_queue_secs(&self.convert_files, true)
+    }
+
+    /// Estimated wall seconds for every ready Convert row before a run
+    /// starts, shown in the idle action bar.
+    pub fn convert_estimate_secs(&self) -> Option<f64> {
+        convert_queue_secs(&self.convert_files, false)
     }
 
     /// Quality protection leaves resolution and the requested audio target
@@ -3025,6 +3101,47 @@ mod tests {
             Some("Already .xlsx")
         );
         assert_eq!(s.convert_files[0].target_ext, "pdf");
+    }
+
+    #[test]
+    fn convert_eta_tracks_ready_rows_progress_and_target() {
+        let mut s = app();
+        let make = |name: &str, ext: &str, target: &str| {
+            let mut it =
+                ConvertItem::new(PathBuf::from(name), 1_000_000, MediaKind::Video, ext.into());
+            it.media = Some(video());
+            it.target_ext = target.into();
+            it
+        };
+        let mut single = app();
+        single.convert_files = vec![make("a.mkv", "mkv", "mp4")];
+        let one = single.convert_estimate_secs().unwrap();
+        assert!(one > 0.0);
+        assert_eq!(single.convert_remaining_secs(), None);
+
+        s.convert_files = vec![make("a.mkv", "mkv", "mp4"), make("b.mkv", "mkv", "mp4")];
+        let two = s.convert_estimate_secs().unwrap();
+        assert!(two > one && two < one * 2.0);
+        s.convert_files[0].done = true;
+        assert_eq!(s.convert_estimate_secs(), Some(one));
+        s.convert_files[1].left_out = Some("Already .mp4".into());
+        assert_eq!(s.convert_estimate_secs(), None);
+        s.convert_files[1].left_out = None;
+
+        s.convert_executing = true;
+        assert_eq!(s.convert_remaining_secs(), Some(one));
+        s.convert_files[1].frac = 0.5;
+        let halfway = s.convert_remaining_secs().unwrap();
+        assert!(
+            (halfway - one * 0.5).abs() < 1e-6,
+            "one={one}, halfway={halfway}"
+        );
+
+        // Re-encoding WebM is much slower than remuxing to MP4.
+        let mut webm = app();
+        webm.convert_files = vec![make("a.mkv", "mkv", "webm")];
+        let slow = webm.convert_estimate_secs().unwrap();
+        assert!(slow > one * 5.0, "webm={slow}, mp4={one}");
     }
 
     #[test]

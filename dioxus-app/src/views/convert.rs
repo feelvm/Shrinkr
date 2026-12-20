@@ -390,18 +390,29 @@ fn ConvertActionBar() -> Element {
         .iter()
         .filter(|f| f.left_out.is_some())
         .count();
+    let eta = if executing {
+        s.convert_remaining_secs()
+    } else {
+        s.convert_estimate_secs()
+    };
     drop(s);
     if executing {
         let run_total = (done_run + ready).max(1);
         let frac = (done_run as f64 + remaining_frac) / run_total as f64;
         let pct = format!("{:.0}%", frac * 100.0);
         let headline = format!("Converting · {done_run} of {run_total} done");
+        let eta_label = eta
+            .map(|t| format!("{} left", about_time(t)))
+            .unwrap_or_default();
         return rsx! {
             ActionBar {
                 div { class: "flex min-w-0 flex-1 flex-col gap-2",
                     div { class: "num flex items-baseline gap-3 text-[13px]",
                         span { class: "font-semibold text-foreground", "{headline}" }
                         span { class: "font-semibold text-primary", "{pct}" }
+                        if !eta_label.is_empty() {
+                            span { class: "ml-auto truncate text-xs text-muted-foreground", "{eta_label}" }
+                        }
                     }
                     RunMeter { frac }
                 }
@@ -433,6 +444,11 @@ fn ConvertActionBar() -> Element {
     }
     if failed > 0 {
         parts.push(format!("{failed} failed"));
+    }
+    if ready > 0 {
+        if let Some(t) = eta {
+            parts.push(about_time(t));
+        }
     }
     let line = if total == 0 {
         "Add files, then choose a new type for each.".to_string()
