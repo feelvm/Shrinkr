@@ -390,6 +390,10 @@ pub struct ExecCfg {
     pub keep_subs: bool,
     pub parallel: usize,
     pub replace: bool,
+    /// Destination folder for kept-originals batches. `None` saves next
+    /// to each input; old queue snapshots default to that.
+    #[serde(default)]
+    pub out_dir: Option<PathBuf>,
     pub threshold: f64,
     pub threshold_policy: ThresholdPolicy,
     pub extra_args: Vec<String>,
@@ -429,6 +433,14 @@ pub fn pop_next_segment(
         }
     }
     (None, dropped)
+}
+
+/// Which page's keep-originals destination folder is being picked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OutputDirTarget {
+    Shrink,
+    Convert,
+    Optimize,
 }
 
 /// Per-file encode progress. The group bar is the mean of these, so it
@@ -560,6 +572,9 @@ pub struct AppState {
     /// Replace originals after a verified encode. Default false: outputs
     /// land beside the source, matching the README's safe-by-default rule.
     pub replace: bool,
+    /// Destination folder when originals are kept (`None` = beside each
+    /// source). Ignored while `replace` is on.
+    pub shrink_out_dir: Option<PathBuf>,
     /// Opus target in bps for re-encoded audio (`None` = Off: keep all
     /// audio tracks as-is). Drives plan, estimate and encode together.
     pub opus_bps: Option<u32>,
@@ -638,6 +653,9 @@ pub struct AppState {
     pub convert_scanning: bool,
     pub convert_executing: bool,
     pub convert_replace: bool,
+    /// Destination folder for kept-originals conversions (`None` = beside
+    /// each source). Ignored while `convert_replace` is on.
+    pub convert_out_dir: Option<PathBuf>,
     pub convert_cancel: Option<Arc<AtomicBool>>,
     pub convert_done: usize,
     // ── Optimize tab ──
@@ -645,6 +663,9 @@ pub struct AppState {
     pub optimize_scanning: bool,
     pub optimize_executing: bool,
     pub optimize_replace: bool,
+    /// Destination folder for kept-originals optimize batches (`None` =
+    /// beside each source). Ignored while `optimize_replace` is on.
+    pub optimize_out_dir: Option<PathBuf>,
     pub optimize_cancel: Option<Arc<AtomicBool>>,
     pub optimize_done: usize,
     /// Pause flag shared with the optimize workers: set, they stop
@@ -1013,6 +1034,7 @@ impl OptimizeItem {
 pub struct OptimizeBatch {
     pub indices: Vec<usize>,
     pub replace: bool,
+    pub out_dir: Option<PathBuf>,
     pub pdf_preset: shrinkr_core::pdf::PdfPreset,
     pub level: shrinkr_core::optimize::OptimizeLevel,
 }
@@ -1115,6 +1137,7 @@ impl Default for AppState {
             queue_restoring: false,
             parallel: 2,
             replace: false,
+            shrink_out_dir: None,
             extra_args: String::new(),
             target_text: "2x".into(),
             target_solving: false,
@@ -1155,12 +1178,14 @@ impl Default for AppState {
             convert_scanning: false,
             convert_executing: false,
             convert_replace: false,
+            convert_out_dir: None,
             convert_cancel: None,
             convert_done: 0,
             optimize_files: vec![],
             optimize_scanning: false,
             optimize_executing: false,
             optimize_replace: false,
+            optimize_out_dir: None,
             optimize_cancel: None,
             optimize_done: 0,
             optimize_pause: None,
@@ -1267,6 +1292,25 @@ impl AppState {
         self.probe_done = 0;
         self.probe_total = 0;
         dropped
+    }
+
+    /// Keep-originals destination folder for one page (`None` = beside
+    /// each source).
+    pub fn output_dir(&self, target: OutputDirTarget) -> Option<&std::path::Path> {
+        match target {
+            OutputDirTarget::Shrink => self.shrink_out_dir.as_deref(),
+            OutputDirTarget::Convert => self.convert_out_dir.as_deref(),
+            OutputDirTarget::Optimize => self.optimize_out_dir.as_deref(),
+        }
+    }
+
+    /// Set or clear one page's keep-originals destination folder.
+    pub fn set_output_dir(&mut self, target: OutputDirTarget, dir: Option<PathBuf>) {
+        match target {
+            OutputDirTarget::Shrink => self.shrink_out_dir = dir,
+            OutputDirTarget::Convert => self.convert_out_dir = dir,
+            OutputDirTarget::Optimize => self.optimize_out_dir = dir,
+        }
     }
 
     /// Pending Convert rows grouped by kind for the sidebar's bulk output
@@ -2392,6 +2436,7 @@ mod tests {
             keep_subs: true,
             parallel: 2,
             replace: true,
+            out_dir: None,
             threshold: 99.0,
             threshold_policy: ThresholdPolicy::Skip,
             extra_args: vec![],
@@ -2437,6 +2482,7 @@ mod tests {
             keep_subs: true,
             parallel: 2,
             replace: true,
+            out_dir: None,
             threshold: 99.0,
             threshold_policy: ThresholdPolicy::Skip,
             extra_args: vec![],
@@ -2460,6 +2506,7 @@ mod tests {
                 keep_subs: true,
                 parallel: 2,
                 replace: true,
+                out_dir: None,
                 threshold: 10.0,
                 threshold_policy: ThresholdPolicy::Warn,
                 extra_args: vec![],
@@ -2493,6 +2540,7 @@ mod tests {
             keep_subs: true,
             parallel: 2,
             replace: true,
+            out_dir: None,
             threshold: 10.0,
             threshold_policy: ThresholdPolicy::Warn,
             extra_args: vec![],
@@ -2539,6 +2587,7 @@ mod tests {
             keep_subs: true,
             parallel: 2,
             replace: true,
+            out_dir: None,
             threshold: 10.0,
             threshold_policy: ThresholdPolicy::Warn,
             extra_args: vec![],
@@ -2652,6 +2701,7 @@ mod tests {
             keep_subs: true,
             parallel: 4,
             replace: true,
+            out_dir: None,
             threshold: 10.0,
             threshold_policy: ThresholdPolicy::Warn,
             extra_args: vec![],
@@ -2694,6 +2744,7 @@ mod tests {
             keep_subs: true,
             parallel: 1,
             replace: true,
+            out_dir: None,
             threshold: 10.0,
             threshold_policy: ThresholdPolicy::Warn,
             extra_args: vec![],
@@ -2717,6 +2768,7 @@ mod tests {
             keep_subs: true,
             parallel: 1,
             replace: true,
+            out_dir: None,
             threshold: 10.0,
             threshold_policy: ThresholdPolicy::Warn,
             extra_args: vec![],
@@ -2739,6 +2791,7 @@ mod tests {
             keep_subs: true,
             parallel: 2,
             replace: true,
+            out_dir: None,
             threshold: 10.0,
             threshold_policy: ThresholdPolicy::Warn,
             extra_args: vec![],
@@ -2793,6 +2846,7 @@ mod tests {
                 keep_subs: true,
                 parallel: 2,
                 replace: true,
+                out_dir: None,
                 threshold: 10.0,
                 threshold_policy: ThresholdPolicy::Warn,
                 extra_args: vec![],
@@ -2971,6 +3025,27 @@ mod tests {
             Some("Already .xlsx")
         );
         assert_eq!(s.convert_files[0].target_ext, "pdf");
+    }
+
+    #[test]
+    fn output_dir_targets_are_independent() {
+        let mut s = app();
+        for target in [
+            OutputDirTarget::Shrink,
+            OutputDirTarget::Convert,
+            OutputDirTarget::Optimize,
+        ] {
+            assert_eq!(s.output_dir(target), None);
+        }
+        s.set_output_dir(OutputDirTarget::Convert, Some(PathBuf::from("out")));
+        assert_eq!(
+            s.output_dir(OutputDirTarget::Convert),
+            Some(std::path::Path::new("out"))
+        );
+        assert_eq!(s.output_dir(OutputDirTarget::Shrink), None);
+        assert_eq!(s.output_dir(OutputDirTarget::Optimize), None);
+        s.set_output_dir(OutputDirTarget::Convert, None);
+        assert_eq!(s.output_dir(OutputDirTarget::Convert), None);
     }
 
     #[test]

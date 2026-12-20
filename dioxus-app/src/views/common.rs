@@ -4,9 +4,9 @@
 
 use crate::components::ui::{Button, ButtonVariant};
 use crate::jobs::JobMsg;
-use crate::state::AppState;
+use crate::state::{AppState, OutputDirTarget};
 use dioxus::prelude::*;
-use icons::{FolderPlus, Plus};
+use icons::{FolderPlus, Plus, X};
 use std::path::PathBuf;
 
 /// Which pipeline an import feeds.
@@ -265,6 +265,71 @@ pub fn Field(
             {children}
             if let Some(h) = hint {
                 p { class: "text-xs leading-snug text-faint", "{h}" }
+            }
+        }
+    }
+}
+
+/// Destination folder control for keep-originals batches. Shows the
+/// current folder (or "Next to originals"), opens a native folder picker
+/// on click, and offers a clear button once a folder is chosen.
+#[component]
+pub fn OutputDirField(#[props(default)] disabled: bool, target: OutputDirTarget) -> Element {
+    let mut state = use_context::<Signal<AppState>>();
+    let parent = crate::dialog::DialogParent::capture(&dioxus::desktop::use_window());
+    let dir = state
+        .read()
+        .output_dir(target)
+        .map(std::path::Path::to_path_buf);
+    let text = dir
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "Next to originals".to_string());
+    let has_dir = dir.is_some();
+    let start = dir.clone();
+    rsx! {
+        Field { label: "Save to",
+            div { class: "flex min-w-0 items-center gap-1.5",
+                span {
+                    class: "min-w-0 flex-1 truncate text-xs text-muted-foreground",
+                    title: "{text}",
+                    "{text}"
+                }
+                button {
+                    r#type: "button",
+                    class: "inline-flex h-8 shrink-0 items-center rounded-md border border-input bg-secondary px-2.5 text-xs font-medium text-foreground outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/60 disabled:pointer-events-none disabled:opacity-50",
+                    disabled,
+                    "aria-label": "Choose output folder",
+                    onclick: move |_| {
+                        let tx = crate::pump_tx(&state);
+                        let start = start.clone();
+                        std::thread::spawn(move || {
+                            let mut dlg = rfd::FileDialog::new();
+                            if let Some(p) = &parent {
+                                dlg = dlg.set_parent(p);
+                            }
+                            if let Some(s) = &start {
+                                if s.is_dir() {
+                                    dlg = dlg.set_directory(s);
+                                }
+                            }
+                            if let Some(path) = dlg.pick_folder() {
+                                let _ = tx.unbounded_send(JobMsg::OutputDirPicked { target, dir: path });
+                            }
+                        });
+                    },
+                    if has_dir { "Change" } else { "Choose" }
+                }
+                if has_dir {
+                    button {
+                        r#type: "button",
+                        class: "inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-input bg-secondary text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 disabled:pointer-events-none disabled:opacity-50",
+                        disabled,
+                        "aria-label": "Save next to originals",
+                        onclick: move |_| state.write().set_output_dir(target, None),
+                        X { class: "size-3.5" }
+                    }
+                }
             }
         }
     }

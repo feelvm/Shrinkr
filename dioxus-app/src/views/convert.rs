@@ -4,7 +4,7 @@
 
 use super::common::*;
 use crate::components::ui::{Button, ButtonVariant, Spinner};
-use crate::state::AppState;
+use crate::state::{AppState, OutputDirTarget};
 use dioxus::document;
 use dioxus::prelude::*;
 use icons::{Info, Square, Trash2, X};
@@ -270,6 +270,9 @@ fn ConvertSettings() -> Element {
     let replace = s.convert_replace;
     let executing = s.convert_executing;
     let caps_ready = s.convert_caps_ready;
+    let originals_hint = replace.then(|| {
+        "Each original is replaced only after the converted file is verified.".to_string()
+    });
     let bulk_groups = if executing {
         Vec::new()
     } else {
@@ -330,15 +333,14 @@ fn ConvertSettings() -> Element {
         PanelSection { title: "Output",
             Field {
                 label: "Originals",
-                hint: if replace {
-                    "Each original is replaced only after the converted file is verified."
-                } else {
-                    "Converted files are saved next to the originals."
-                },
+                hint: originals_hint,
                 div { class: "flex gap-0.5 rounded-md bg-secondary p-0.5",
                     button { class: seg_cls(!replace), disabled: executing, onclick: move |_| state.write().convert_replace = false, "Keep" }
                     button { class: seg_cls(replace), disabled: executing, onclick: move |_| state.write().convert_replace = true, "Replace" }
                 }
+            }
+            if !replace {
+                OutputDirField { target: OutputDirTarget::Convert, disabled: executing }
             }
             p { class: "text-xs leading-snug text-faint",
                 "Pick each file's new type in its row. Shrinkr copies streams when the new container allows it and only re-encodes when it has to."

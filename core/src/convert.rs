@@ -1516,9 +1516,33 @@ pub fn place_converted_output(
     target_ext: &str,
     replace: bool,
 ) -> Result<(i64, PathBuf), String> {
+    place_converted_output_to(orig, tmp_out, target_ext, replace, None)
+}
+
+/// [`place_converted_output`] with an explicit destination folder for the
+/// keep-originals case (`replace=false`). `dest_dir=None` saves next to
+/// the original; replacement always lands beside the original.
+pub fn place_converted_output_to(
+    orig: &Path,
+    tmp_out: &Path,
+    target_ext: &str,
+    replace: bool,
+    dest_dir: Option<&Path>,
+) -> Result<(i64, PathBuf), String> {
+    let _placement = crate::ffmpeg::lock_placement();
     let orig_len = std::fs::metadata(orig).map(|m| m.len()).unwrap_or(0) as i64;
     let new_len = std::fs::metadata(tmp_out).map(|m| m.len()).unwrap_or(0) as i64;
-    let parent = orig.parent();
+    if !replace {
+        if let Some(dir) = dest_dir {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("create output folder {}: {e}", dir.display()))?;
+        }
+    }
+    let parent = if replace {
+        orig.parent()
+    } else {
+        dest_dir.or_else(|| orig.parent())
+    };
     let stem = orig
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1955,6 +1979,46 @@ mod tests {
         assert_eq!(dest, d.join("clip-converted.mp4"));
         assert_eq!(std::fs::read(&other).unwrap(), b"unrelated");
         assert!(orig.exists(), "keep-both must not delete the original");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn place_converted_output_to_saves_in_chosen_folder() {
+        let d = std::env::temp_dir().join(format!(
+            "shrinkr-conv-outdir-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|t| t.as_nanos())
+                .unwrap_or(0)
+        ));
+        let src = d.join("src");
+        let out = d.join("out");
+        std::fs::create_dir_all(&src).unwrap();
+        let orig = src.join("clip.avi");
+        let tmp = src.join("tmp-out.mp4");
+        std::fs::write(&orig, b"orig-avi").unwrap();
+        std::fs::write(&tmp, b"converted").unwrap();
+        let (saved, dest) =
+            place_converted_output_to(&orig, &tmp, "mp4", false, Some(&out)).unwrap();
+        assert_eq!(saved, 0);
+        assert_eq!(dest, out.join("clip.mp4"));
+        assert!(orig.exists(), "keep-both must not delete the original");
+        assert_eq!(std::fs::read(out.join("clip.mp4")).unwrap(), b"converted");
+
+        // A second file with the same stem gets the collision suffix in
+        // the chosen folder rather than clobbering the first.
+        let tmp2 = src.join("tmp-out-2.mp4");
+        std::fs::write(&tmp2, b"converted-again").unwrap();
+        let (_, dest2) = place_converted_output_to(&orig, &tmp2, "mp4", false, Some(&out)).unwrap();
+        assert_eq!(dest2, out.join("clip-converted.mp4"));
+
+        // Replacement ignores the chosen folder and lands beside the
+        // original.
+        let tmp3 = src.join("tmp-out-3.mp4");
+        std::fs::write(&tmp3, b"replaced").unwrap();
+        let (_, dest3) = place_converted_output_to(&orig, &tmp3, "mp4", true, Some(&out)).unwrap();
+        assert_eq!(dest3, src.join("clip.mp4"));
+        assert!(!orig.exists());
         std::fs::remove_dir_all(&d).ok();
     }
 }

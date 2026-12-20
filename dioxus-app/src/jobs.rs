@@ -9,7 +9,7 @@ use crate::state::{pop_next_segment, tool_ok, AppState};
 use dioxus::prelude::*;
 use futures_channel::mpsc::UnboundedSender;
 use shrinkr_core::bench;
-use shrinkr_core::ffmpeg::{place_output, EncodeBackend, FfmpegBackend};
+use shrinkr_core::ffmpeg::{place_output_to, EncodeBackend, FfmpegBackend};
 use shrinkr_core::media::{human_bytes, probe_file, MediaFile};
 use shrinkr_core::pipeline::{preflight_auto_with, EstParams, Preflight, ThresholdPolicy};
 use std::collections::HashSet;
@@ -213,6 +213,11 @@ pub enum JobMsg {
     UpdateInstalled(Result<String, String>),
     FfmpegFetchProgress(f64),
     FfmpegFetched(Result<String, String>),
+    /// Keep-originals destination folder chosen from a page's settings.
+    OutputDirPicked {
+        target: crate::state::OutputDirTarget,
+        dir: PathBuf,
+    },
     // ── Startup warmup (run off the UI thread) ──
     /// Tool probes that used to run synchronously in `AppState::default`
     /// and froze the first paint.
@@ -475,6 +480,7 @@ fn run_one_job(
     threshold_policy: ThresholdPolicy,
     job_idx: usize,
     replace: bool,
+    out_dir: Option<&Path>,
     extra_args: Vec<String>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<JobOutcome, String> {
@@ -502,7 +508,7 @@ fn run_one_job(
     // Still images take the image branch: dedicated encoder, temp
     // extension and placement ext; the video pipeline never sees them.
     if shrinkr_core::images::is_shrinkable_image(&f.path) {
-        return run_one_image_job(tx, f, params, replace, cancel);
+        return run_one_image_job(tx, f, params, replace, out_dir, cancel);
     }
     let staged = shrinkr_core::ffmpeg::stage_output(&f.path)?;
     let tmp_out = staged.path().join("output.mkv");
@@ -731,7 +737,7 @@ fn run_one_job(
         Some((w, h)) => format!(" scale_cuda→{}x{}", w, h),
         None => String::new(),
     };
-    let (saved, dest) = place_output(&f.path, &tmp_out, replace, "mkv")?;
+    let (saved, dest) = place_output_to(&f.path, &tmp_out, replace, "mkv", out_dir)?;
     let dest_name = dest.file_name().and_then(|x| x.to_str()).unwrap_or("?");
     let mut detail = format!(
         "done {}: {} → {} ({:.0}%) in {:.0}s, {:.0} fps, {:.2}x realtime [{} {}{}, hwdec={}, audio={}, orig={}]",
@@ -788,6 +794,7 @@ fn run_one_image_job(
     f: MediaFile,
     params: EstParams,
     replace: bool,
+    out_dir: Option<&Path>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<JobOutcome, String> {
     use shrinkr_core::images::{encode_image_with_fallback, plan_image, ImageOutcome};
@@ -831,7 +838,7 @@ fn run_one_image_job(
             });
         }
     };
-    let (saved, dest) = place_output(&f.path, &tmp_final, replace, plan.target_ext)?;
+    let (saved, dest) = place_output_to(&f.path, &tmp_final, replace, plan.target_ext, out_dir)?;
     let dest_name = dest.file_name().and_then(|x| x.to_str()).unwrap_or("?");
     let detail = format!(
         "done {}: {} → {} ({:.0}%) in {:.1}s [{} {}, {} orig={}]",
@@ -865,6 +872,7 @@ pub fn start_exec(
     keep_subs: bool,
     parallel: usize,
     replace: bool,
+    out_dir: Option<PathBuf>,
     threshold: f64,
     threshold_policy: ThresholdPolicy,
     extra_args: Vec<String>,
@@ -918,6 +926,7 @@ pub fn start_exec(
             let extra_args = extra_args.clone();
             let cancel = cancel.clone();
             let skips = skips.clone();
+            let out_dir = out_dir.clone();
             handles.push(thread::spawn(move || loop {
                 // Paused run: hold before claiming the next file until
                 // resumed or cancelled — cancel wins so a pause left set
@@ -964,6 +973,7 @@ pub fn start_exec(
                     threshold_policy,
                     i,
                     replace,
+                    out_dir.as_deref(),
                     extra_args.as_ref().clone(),
                     &cancel,
                 ) {
@@ -1278,6 +1288,7 @@ pub fn start_optimize_batch(
         files,
         batch.indices,
         batch.replace,
+        batch.out_dir,
         batch.pdf_preset,
         batch.level,
         cancel,
@@ -1606,6 +1617,7 @@ fn run_one_optimize(
     item: &crate::state::OptimizeItem,
     job_idx: usize,
     replace: bool,
+    out_dir: Option<&Path>,
     pdf_preset: shrinkr_core::pdf::PdfPreset,
     level: shrinkr_core::optimize::OptimizeLevel,
     cancel: &Arc<AtomicBool>,
@@ -1689,7 +1701,7 @@ fn run_one_optimize(
     };
     // Verified output is in the temp file; place it beside the source
     // (or over it when replacement was requested).
-    let (_delta, dest) = place_output(&item.path, &tmp, replace, &ext)?;
+    let (_delta, dest) = place_output_to(&item.path, &tmp, replace, &ext, out_dir)?;
     let _ = std::fs::remove_file(&tmp);
     let dest_name = dest.file_name().and_then(|x| x.to_str()).unwrap_or("?");
     let detail = format!(
@@ -1714,6 +1726,7 @@ pub fn start_optimize_exec(
     files: Vec<crate::state::OptimizeItem>,
     indices: Vec<usize>,
     replace: bool,
+    out_dir: Option<PathBuf>,
     pdf_preset: shrinkr_core::pdf::PdfPreset,
     level: shrinkr_core::optimize::OptimizeLevel,
     cancel: Arc<AtomicBool>,
@@ -1738,6 +1751,7 @@ pub fn start_optimize_exec(
             let next = next.clone();
             let cancel = cancel.clone();
             let pause = pause.clone();
+            let out_dir = out_dir.clone();
             handles.push(thread::spawn(move || loop {
                 // Pause holds the queue at the next file; a file already
                 // inside an optimizer call cannot be suspended and runs
@@ -1758,7 +1772,16 @@ pub fn start_optimize_exec(
                 if cancel.load(Ordering::Relaxed) {
                     continue;
                 }
-                match run_one_optimize(&tx, &files[i], i, replace, pdf_preset, level, &cancel) {
+                match run_one_optimize(
+                    &tx,
+                    &files[i],
+                    i,
+                    replace,
+                    out_dir.as_deref(),
+                    pdf_preset,
+                    level,
+                    &cancel,
+                ) {
                     Ok(OptimizeOutcome::Done {
                         detail,
                         output_bytes,
@@ -1822,9 +1845,10 @@ fn run_one_convert(
     item: crate::state::ConvertItem,
     job_idx: usize,
     replace: bool,
+    out_dir: Option<&Path>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<String, String> {
-    use shrinkr_core::convert::{place_converted_output, run_convert, run_document_convert};
+    use shrinkr_core::convert::{place_converted_output_to, run_convert, run_document_convert};
     if item.target_ext.is_empty() {
         return Err(format!("skip {}: no output type selected", item.name()));
     }
@@ -1860,7 +1884,7 @@ fn run_one_convert(
             return Err("cancelled".into());
         }
         let (saved, dest) =
-            place_converted_output(&item.path, &tmp_out, &item.target_ext, replace)?;
+            place_converted_output_to(&item.path, &tmp_out, &item.target_ext, replace, out_dir)?;
         let _ = std::fs::remove_file(&tmp_out);
         return Ok(format!(
             "done {}: {} → {} (office) in {:.0}s [{}] orig={}",
@@ -1897,7 +1921,8 @@ fn run_one_convert(
         let _ = std::fs::remove_file(&tmp_out);
         return Err("cancelled".into());
     }
-    let (saved, dest) = place_converted_output(&item.path, &tmp_out, &item.target_ext, replace)?;
+    let (saved, dest) =
+        place_converted_output_to(&item.path, &tmp_out, &item.target_ext, replace, out_dir)?;
     let _ = std::fs::remove_file(&tmp_out);
     let mode = if shrinkr_core::convert::is_audio_extract(item.kind, &item.target_ext) {
         if er.copied {
@@ -1933,6 +1958,7 @@ pub fn start_convert_exec(
     files: Vec<crate::state::ConvertItem>,
     indices: Vec<usize>,
     replace: bool,
+    out_dir: Option<PathBuf>,
     cancel: Arc<AtomicBool>,
 ) {
     thread::spawn(move || {
@@ -1966,6 +1992,7 @@ pub fn start_convert_exec(
             let queue = queue.clone();
             let next = next.clone();
             let cancel = cancel.clone();
+            let out_dir = out_dir.clone();
             handles.push(thread::spawn(move || loop {
                 let k = next.fetch_add(1, Ordering::Relaxed);
                 if k >= queue.len() {
@@ -1975,7 +2002,14 @@ pub fn start_convert_exec(
                 if cancel.load(Ordering::Relaxed) {
                     continue;
                 }
-                match run_one_convert(&tx, files[i].clone(), i, replace, &cancel) {
+                match run_one_convert(
+                    &tx,
+                    files[i].clone(),
+                    i,
+                    replace,
+                    out_dir.as_deref(),
+                    &cancel,
+                ) {
                     Ok(detail) => send(&tx, JobMsg::ConvertFileDone { job: i, detail }),
                     Err(e) => send(
                         &tx,
@@ -2502,6 +2536,7 @@ fn apply_msg_inner(s: &mut AppState, msg: JobMsg) {
                         seg.cfg.keep_subs,
                         seg.cfg.parallel,
                         seg.cfg.replace,
+                        seg.cfg.out_dir,
                         seg.cfg.threshold,
                         if seg.warn {
                             ThresholdPolicy::Warn
@@ -2879,6 +2914,9 @@ fn apply_msg_inner(s: &mut AppState, msg: JobMsg) {
                 }
             }
         }
+        JobMsg::OutputDirPicked { target, dir } => {
+            s.set_output_dir(target, Some(dir));
+        }
         JobMsg::ToolsChecked { ffmpeg, ffprobe } => {
             // Correct the optimistic startup flags (a genuinely missing
             // tool surfaces its badge within a second of launch).
@@ -2916,6 +2954,7 @@ mod regression_tests {
         let batch = || crate::state::OptimizeBatch {
             indices: vec![0],
             replace: false,
+            out_dir: None,
             pdf_preset: shrinkr_core::pdf::PdfPreset::Balanced,
             level: shrinkr_core::optimize::OptimizeLevel::Balanced,
         };
@@ -2991,6 +3030,7 @@ mod regression_tests {
             false,
             1,
             false,
+            None,
             0.0,
             ThresholdPolicy::Warn,
             vec![],
@@ -3062,6 +3102,7 @@ mod regression_tests {
             ThresholdPolicy::Warn,
             0,
             false,
+            None,
             vec![],
             &cancel,
         )
@@ -3139,6 +3180,7 @@ mod regression_tests {
             ThresholdPolicy::Warn,
             0,
             false,
+            None,
             vec![],
             &cancel,
         )

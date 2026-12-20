@@ -1590,6 +1590,16 @@ pub(crate) fn move_file_robust(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Serializes destination naming + placement across worker threads so
+/// parallel jobs flattening into one chosen output folder cannot race
+/// on a colliding name.
+pub(crate) fn lock_placement() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 fn unique_dest(base: &Path) -> PathBuf {
     if !base.exists() {
         return base.to_path_buf();
@@ -1639,6 +1649,20 @@ pub fn place_output(
     replace: bool,
     dest_ext: &str,
 ) -> Result<(i64, PathBuf), String> {
+    place_output_to(orig, tmp_out, replace, dest_ext, None)
+}
+
+/// [`place_output`] with an explicit destination folder for the
+/// keep-originals case (`replace=false`). `dest_dir=None` saves next to
+/// the original; replacement always lands beside the original.
+pub fn place_output_to(
+    orig: &Path,
+    tmp_out: &Path,
+    replace: bool,
+    dest_ext: &str,
+    dest_dir: Option<&Path>,
+) -> Result<(i64, PathBuf), String> {
+    let _placement = lock_placement();
     let orig_len = std::fs::metadata(orig).map(|m| m.len()).unwrap_or(0) as i64;
     let new_len = std::fs::metadata(tmp_out).map(|m| m.len()).unwrap_or(0) as i64;
     if replace {
@@ -1677,7 +1701,20 @@ pub fn place_output(
             Ok(((orig_len - new_len).max(0), dest))
         }
     } else {
-        let dest = unique_dest(&orig.with_extension(dest_ext));
+        let base = match dest_dir {
+            Some(dir) => {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| format!("create output folder {}: {e}", dir.display()))?;
+                let mut name = orig
+                    .file_name()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("output"));
+                name.set_extension(dest_ext);
+                dir.join(name)
+            }
+            None => orig.with_extension(dest_ext),
+        };
+        let dest = unique_dest(&base);
         move_file_robust(tmp_out, &dest)
             .map_err(|e| format!("move {} into place: {e}", dest.display()))?;
         Ok((0, dest))
@@ -1806,6 +1843,66 @@ mod tests {
         assert_eq!(dest, d.join("movie.shrunk.mkv"));
         assert_eq!(fs::read(&other).unwrap(), b"unrelated");
         assert_eq!(fs::read(&dest).unwrap(), b"shrunk");
+        fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn place_output_to_saves_kept_originals_in_chosen_folder() {
+        let d = tmp_dir("outdir");
+        let src = d.join("src");
+        let out = d.join("out");
+        fs::create_dir_all(&src).unwrap();
+        let orig = src.join("movie.mp4");
+        let tmp = src.join("tmp-out.mkv");
+        fs::write(&orig, b"orig-mp4").unwrap();
+        fs::write(&tmp, b"shrunk").unwrap();
+        let (saved, dest) = place_output_to(&orig, &tmp, false, "mkv", Some(&out)).unwrap();
+        assert_eq!(saved, 0);
+        assert_eq!(dest, out.join("movie.mkv"));
+        assert!(orig.exists(), "original must stay when keeping both");
+        assert_eq!(fs::read(out.join("movie.mkv")).unwrap(), b"shrunk");
+
+        let tmp2 = src.join("tmp-out-2.mkv");
+        fs::write(&tmp2, b"shrunk-again").unwrap();
+        let (_, dest2) = place_output_to(&orig, &tmp2, false, "mkv", Some(&out)).unwrap();
+        assert_eq!(dest2, out.join("movie.shrunk.mkv"));
+
+        let tmp3 = src.join("tmp-out-3.mkv");
+        fs::write(&tmp3, b"replaced").unwrap();
+        let (_, dest3) = place_output_to(&orig, &tmp3, true, "mkv", Some(&out)).unwrap();
+        assert_eq!(dest3, src.join("movie.mkv"));
+        assert!(!orig.exists());
+        fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn place_output_to_serializes_colliding_names_in_one_output_folder() {
+        let d = tmp_dir("outdir-race");
+        let out = d.join("out");
+        let mut handles = vec![];
+        for i in 0..4 {
+            let src = d.join(format!("src{i}"));
+            fs::create_dir_all(&src).unwrap();
+            let orig = src.join("movie.mp4");
+            let tmp = src.join("tmp-out.mkv");
+            fs::write(&orig, format!("orig-{i}")).unwrap();
+            fs::write(&tmp, format!("out-{i}")).unwrap();
+            let out = out.clone();
+            let expected = format!("out-{i}").into_bytes();
+            handles.push(std::thread::spawn(move || {
+                let (_, dest) = place_output_to(&orig, &tmp, false, "mkv", Some(&out)).unwrap();
+                (dest, expected)
+            }));
+        }
+        let mut dests: Vec<PathBuf> = vec![];
+        for h in handles {
+            let (dest, expected) = h.join().unwrap();
+            assert!(dest.starts_with(&out), "{}", dest.display());
+            assert_eq!(fs::read(&dest).unwrap(), expected);
+            assert!(!dests.contains(&dest), "duplicate destination {dest:?}");
+            dests.push(dest);
+        }
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 4);
         fs::remove_dir_all(&d).ok();
     }
 

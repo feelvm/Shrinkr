@@ -69,6 +69,9 @@ pub struct GuiSettings {
     // ── Convert / Optimize tabs ──
     pub convert_replace: bool,
     pub optimize_replace: bool,
+    pub shrink_out_dir: Option<std::path::PathBuf>,
+    pub convert_out_dir: Option<std::path::PathBuf>,
+    pub optimize_out_dir: Option<std::path::PathBuf>,
     pub optimize_pdf_preset: shrinkr_core::pdf::PdfPreset,
     pub optimize_image_level: shrinkr_core::optimize::OptimizeLevel,
     /// Log severity lanes the user turned off.
@@ -113,6 +116,9 @@ impl GuiSettings {
         s.muted_codecs = self.muted_codecs.iter().cloned().collect();
         s.convert_replace = self.convert_replace;
         s.optimize_replace = self.optimize_replace;
+        s.shrink_out_dir = self.shrink_out_dir.clone();
+        s.convert_out_dir = self.convert_out_dir.clone();
+        s.optimize_out_dir = self.optimize_out_dir.clone();
         s.optimize_pdf_preset = self.optimize_pdf_preset;
         s.optimize_image_level = self.optimize_image_level;
         s.log_filter = self.log_filter;
@@ -149,6 +155,9 @@ pub fn collect(s: &AppState) -> GuiSettings {
         },
         convert_replace: s.convert_replace,
         optimize_replace: s.optimize_replace,
+        shrink_out_dir: s.shrink_out_dir.clone(),
+        convert_out_dir: s.convert_out_dir.clone(),
+        optimize_out_dir: s.optimize_out_dir.clone(),
         optimize_pdf_preset: s.optimize_pdf_preset,
         optimize_image_level: s.optimize_image_level,
         log_filter: s.log_filter,
@@ -796,6 +805,7 @@ mod tests {
             keep_subs: true,
             parallel: 2,
             replace: false,
+            out_dir: None,
             threshold: 10.0,
             threshold_policy: shrinkr_core::pipeline::ThresholdPolicy::Warn,
             extra_args: vec![],
@@ -838,6 +848,9 @@ mod tests {
             muted_codecs: ["mpeg4".to_string()].into_iter().collect(),
             convert_replace: true,
             optimize_replace: true,
+            shrink_out_dir: Some(PathBuf::from("out/shrink")),
+            convert_out_dir: Some(PathBuf::from("out/convert")),
+            optimize_out_dir: Some(PathBuf::from("out/optimize")),
             optimize_pdf_preset: shrinkr_core::pdf::PdfPreset::Small,
             optimize_image_level: shrinkr_core::optimize::OptimizeLevel::Max,
             log_filter,
@@ -862,6 +875,9 @@ mod tests {
         assert_eq!(restored.target_text, "400MB");
         assert!(!restored.skip_processed);
         assert!(restored.muted_codecs.contains("mpeg4"));
+        assert_eq!(restored.shrink_out_dir, snap.shrink_out_dir);
+        assert_eq!(restored.convert_out_dir, snap.convert_out_dir);
+        assert_eq!(restored.optimize_out_dir, snap.optimize_out_dir);
         assert_eq!(
             restored.optimize_pdf_preset,
             shrinkr_core::pdf::PdfPreset::Small

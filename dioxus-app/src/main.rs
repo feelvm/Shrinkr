@@ -617,6 +617,11 @@ fn add_staged_clicked(mut state: Signal<AppState>) {
         keep_subs: s.effective_keep_subs(),
         parallel: s.parallel.clamp(1, 8),
         replace: s.replace,
+        out_dir: if s.replace {
+            None
+        } else {
+            s.shrink_out_dir.clone()
+        },
         threshold: s.threshold(),
         threshold_policy: s.threshold_policy(),
         extra_args,
@@ -778,6 +783,11 @@ fn start_batch(
         keep_subs: s.effective_keep_subs(),
         parallel: s.parallel.clamp(1, 8),
         replace: s.replace,
+        out_dir: if s.replace {
+            None
+        } else {
+            s.shrink_out_dir.clone()
+        },
         threshold: s.threshold(),
         threshold_policy: s.threshold_policy(),
         extra_args: Vec::new(),
@@ -819,6 +829,7 @@ fn run_batch(
     let keep_subs = cfg.keep_subs;
     let parallel = cfg.parallel;
     let replace = cfg.replace;
+    let out_dir = cfg.out_dir.clone();
     let threshold = cfg.threshold;
     let threshold_policy = cfg.threshold_policy;
     let extra_args = cfg.extra_args.clone();
@@ -920,6 +931,7 @@ fn run_batch(
         keep_subs,
         parallel,
         replace,
+        out_dir,
         threshold,
         threshold_policy,
         extra_args,
@@ -1084,6 +1096,11 @@ fn convert_clicked(mut state: Signal<AppState>, tx: UnboundedSender<JobMsg>) {
     // Convert never blocks the UI thread on a process spawn.
     let files = s.convert_files.clone();
     let replace = s.convert_replace;
+    let out_dir = if replace {
+        None
+    } else {
+        s.convert_out_dir.clone()
+    };
     drop(s);
     let cancel = Arc::new(AtomicBool::new(false));
     {
@@ -1098,7 +1115,7 @@ fn convert_clicked(mut state: Signal<AppState>, tx: UnboundedSender<JobMsg>) {
         }
         w.push_log(format!("Converting {} file(s)…", ready.len()));
     }
-    crate::jobs::start_convert_exec(tx, files, ready, replace, cancel);
+    crate::jobs::start_convert_exec(tx, files, ready, replace, out_dir, cancel);
 }
 
 
@@ -1281,6 +1298,11 @@ fn optimize_clicked(mut state: Signal<AppState>, tx: UnboundedSender<JobMsg>) {
     let batch = state::OptimizeBatch {
         indices,
         replace: s.optimize_replace,
+        out_dir: if s.optimize_replace {
+            None
+        } else {
+            s.optimize_out_dir.clone()
+        },
         pdf_preset: s.optimize_pdf_preset,
         level: s.optimize_image_level,
     };

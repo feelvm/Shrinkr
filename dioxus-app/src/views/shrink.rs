@@ -6,7 +6,7 @@
 
 use super::common::*;
 use crate::components::ui::{Button, ButtonVariant, Slider, Spinner};
-use crate::state::{AppState, Goal};
+use crate::state::{AppState, Goal, OutputDirTarget};
 use dioxus::document;
 use dioxus::prelude::*;
 use icons::{
@@ -901,6 +901,9 @@ fn ShrinkSettings() -> Element {
     let show_image = empty || s.has_images();
     let preserve = s.preserve_quality;
     let replace = s.replace;
+    let originals_hint = replace.then(|| {
+        "Each original is replaced only after its new version passes verification.".to_string()
+    });
     let scale = s.effective_scale();
     let image_cq = s.image_cq;
     let image_scale = s.image_scale;
@@ -952,15 +955,14 @@ fn ShrinkSettings() -> Element {
             }
             Field {
                 label: "Originals",
-                hint: if replace {
-                    "Each original is replaced only after its new version passes verification."
-                } else {
-                    "New files are saved next to the originals."
-                },
+                hint: originals_hint,
                 div { class: "flex gap-0.5 rounded-md bg-secondary p-0.5",
                     button { class: seg_cls(!replace), onclick: move |_| state.write().replace = false, "Keep" }
                     button { class: seg_cls(replace), onclick: move |_| state.write().replace = true, "Replace" }
                 }
+            }
+            if !replace {
+                OutputDirField { target: OutputDirTarget::Shrink }
             }
         }
         if show_video {

@@ -3,7 +3,7 @@
 
 use super::common::*;
 use crate::components::ui::{Button, ButtonVariant, Spinner};
-use crate::state::{self, AppState};
+use crate::state::{self, AppState, OutputDirTarget};
 use dioxus::document;
 use dioxus::prelude::*;
 use icons::{Pause, Play, Square, Trash2, X};
@@ -209,6 +209,8 @@ fn OptimizeSettings() -> Element {
     let pdf = s.optimize_pdf_preset;
     let level = s.optimize_image_level;
     let replace = s.optimize_replace;
+    let originals_hint = replace
+        .then(|| "Each original is replaced only after the new file is verified.".to_string());
     let empty = s.optimize_files.is_empty();
     let has_pdf = s.optimize_files.iter().any(|f| f.kind == state::OptimizeKind::Pdf);
     let has_image = s.optimize_files.iter().any(|f| f.kind == state::OptimizeKind::Image);
@@ -253,15 +255,14 @@ fn OptimizeSettings() -> Element {
         PanelSection { title: "Output",
             Field {
                 label: "Originals",
-                hint: if replace {
-                    "Each original is replaced only after the new file is verified."
-                } else {
-                    "Optimized files are saved next to the originals."
-                },
+                hint: originals_hint,
                 div { class: "flex gap-0.5 rounded-md bg-secondary p-0.5",
                     button { class: seg_cls(!replace), disabled: locked, onclick: move |_| state.write().optimize_replace = false, "Keep" }
                     button { class: seg_cls(replace), disabled: locked, onclick: move |_| state.write().optimize_replace = true, "Replace" }
                 }
+            }
+            if !replace {
+                OutputDirField { target: OutputDirTarget::Optimize, disabled: locked }
             }
             if locked {
                 p { class: "text-xs text-faint", "Settings are locked while this batch is queued or running." }
