@@ -112,8 +112,8 @@ jobs:
         shell: pwsh
         run: |
           $ProgressPreference = 'SilentlyContinue'
-          $tag = "autobuild-2026-12-04-12-45"
-          $asset = "ffmpeg-N-129501-g48f73e9288-win64-gpl.zip"
+          $tag = "autobuild-2026-12-20-12-53"
+          $asset = "ffmpeg-N-130365-g34cdb7c1ee-win64-gpl.zip"
           $pin = Select-String -Path FFMPEG-PINS.sha256 -Pattern ("^[0-9a-f]{64}[ 	]+" + [regex]::Escape($asset)) |
             Select-Object -First 1
           if (-not $pin) { throw "no SHA-256 pin for $asset in FFMPEG-PINS.sha256" }
@@ -132,8 +132,8 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
-          tag="autobuild-2026-12-04-12-45"
-          asset="ffmpeg-N-129501-g48f73e9288-linux64-gpl.tar.xz"
+          tag="autobuild-2026-12-20-12-53"
+          asset="ffmpeg-N-130365-g34cdb7c1ee-linux64-gpl.tar.xz"
           expected=$(grep -E "^[0-9a-f]{64}[[:space:]]+${asset}\$" FFMPEG-PINS.sha256 | awk '{print $1}')
           if [ -z "$expected" ]; then
             echo "no SHA-256 pin for $asset in FFMPEG-PINS.sha256" >&2; exit 1

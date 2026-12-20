@@ -24,8 +24,8 @@ pub fn supported() -> bool {
 /// at. Upstream prunes old autobuild releases after a while, though, so
 /// an aged pin 404s; bumping means a new entry in FFMPEG-PINS.sha256
 /// plus this constant (procedure in that file's header).
-const WIN64_TAG: &str = "autobuild-2026-12-04-12-45";
-const WIN64_ASSET: &str = "ffmpeg-N-129501-g48f73e9288-win64-gpl.zip";
+const WIN64_TAG: &str = "autobuild-2026-12-20-12-53";
+const WIN64_ASSET: &str = "ffmpeg-N-130365-g34cdb7c1ee-win64-gpl.zip";
 
 /// Expected SHA-256 of [`WIN64_ASSET`], read from the repo's pins file —
 /// the same source the release workflow verifies its sidecar downloads

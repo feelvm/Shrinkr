@@ -15,12 +15,12 @@
 #   dated tag is immutable but not permanent. When CI's sidecar download
 #   (or the in-app fetch) starts returning 404, the pin has aged out —
 #   repeat this procedure with a current dated tag.
-# Windows x64 — FFmpeg-Builds master autobuild N-129501-g48f73e9288 (2026-12-04)
-# https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-04-12-45/ffmpeg-N-129501-g48f73e9288-win64-gpl.zip
-cb0323c3696f540cf547076ad32bbaf932cd502c066e80dff79aba497e2586f7  ffmpeg-N-129501-g48f73e9288-win64-gpl.zip
-# Linux x64 — same build as the Windows pin
-# https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-04-12-45/ffmpeg-N-129501-g48f73e9288-linux64-gpl.tar.xz
-0907430ea01f1f18dfda073c2c8aef8b43899828ecae9795324a8a97a4ee11bb  ffmpeg-N-129501-g48f73e9288-linux64-gpl.tar.xz
+# Windows x64 — FFmpeg-Builds master autobuild N-130365-g34cdb7c1ee (2026-12-20)
+# https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-20-12-53/ffmpeg-N-130365-g34cdb7c1ee-win64-gpl.zip
+db7eb20607f0845adb7e701472d644c1357a0c67ca543e8cf3ca5236044a76a9  ffmpeg-N-130365-g34cdb7c1ee-win64-gpl.zip
+# Linux x64 - same build as the Windows pin
+# https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-20-12-53/ffmpeg-N-130365-g34cdb7c1ee-linux64-gpl.tar.xz
+cc6b460c493b26e3f008eff8b5f4cc5c54f8b0c69d707224d8dba9a71cc4f0ef  ffmpeg-N-130365-g34cdb7c1ee-linux64-gpl.tar.xz
 # macOS arm64 — osxexperts.net, ffmpeg 9.0.2 (checked 2026-11-14)
 # https://www.osxexperts.net/ffmpeg902arm.zip
 4597f0f3a397cc0027bfd03dc4dd9c3066be15943cc788370846b4305d178bcb  ffmpeg902arm.zip

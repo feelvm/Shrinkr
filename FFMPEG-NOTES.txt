@@ -10,10 +10,10 @@ upstream projects. Every download — at release time and for the
 in-app "Download FFmpeg" button on Windows — is pinned and verified
 against FFMPEG-PINS.sha256 before anything is unpacked or run:
 
-  Windows x64 : FFmpeg-Builds N-129501-g48f73e9288 master autobuild
-                (tag autobuild-2026-12-04-12-45), GPL build
+  Windows x64 : FFmpeg-Builds N-130365-g34cdb7c1ee master autobuild
+                (tag autobuild-2026-12-20-12-53), GPL build
                 github.com/FFmpeg-Builds/FFmpeg-Builds
-                Sanity-checked 2026-12-04: binaries run; the encoder set
+                Sanity-checked 2026-12-20: binaries run; the encoder set
                 covers Shrinkr's ladder (libx264/x265, SVT-AV1, NVENC).
   Linux x64   : same build as the Windows pin, GPL build
   macOS arm64 : ffmpeg / ffprobe 9.0.2 from www.osxexperts.net
