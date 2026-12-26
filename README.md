@@ -8,6 +8,10 @@ GPU when available — NVIDIA NVENC, Apple VideoToolbox, Intel Quick Sync or AMD
 AMF, including AV1 on supported hardware — and falls back to CPU encoders
 automatically. Built in Rust on FFmpeg.
 
+<p align="center">
+  <a href="docs/screenshots/shrink.png"><img src="docs/screenshots/shrink.png" alt="Shrinkr's Shrink page: a batch of videos and photos with resolution, size, estimated output and percentage saved" width="860"></a>
+</p>
+
 ## What it does
 
 - **Shrink** videos and still images in batches. One quality slider, automatic
@@ -100,6 +104,29 @@ shrinkr-cli --shrink D:\Videos --dry-run
 ```
 
 Run `shrinkr-cli --help` for every flag.
+
+## Screenshots
+
+**Convert** — change file types row by row. Streams are copied when the new
+container allows it and re-encoded only when they have to be.
+
+<p>
+  <a href="docs/screenshots/convert.png"><img src="docs/screenshots/convert.png" alt="Convert page with video, audio, image and subtitle files and per-row target formats" width="860"></a>
+</p>
+
+**Optimize** — shrink PDFs and losslessly recompress PNG and JPEG files. The
+summary strip reports what the last run saved.
+
+<p>
+  <a href="docs/screenshots/optimize.png"><img src="docs/screenshots/optimize.png" alt="Optimize page showing a finished PDF and image optimization run with per-file savings" width="860"></a>
+</p>
+
+**History** — every file shrunk since installation, its folder, size and age,
+plus the total space those runs gave back.
+
+<p>
+  <a href="docs/screenshots/history.png"><img src="docs/screenshots/history.png" alt="History page showing 2.37 GB saved across 20 files" width="860"></a>
+</p>
 
 ## Documentation
 
